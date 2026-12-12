@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock go2hub for the Go2Stick app. Speaks the contract in docs/PROTOCOL.md.
+"""Mock go2hub for the Heel app. Speaks the contract in docs/PROTOCOL.md.
 
 No dog, no WebRTC: fake MJPEG (a generated test card with a frame counter),
 synthetic LiDAR (a room with a ring of pillars), a robot that walks in a

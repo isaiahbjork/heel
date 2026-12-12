@@ -1,8 +1,8 @@
-name: Go2Stick
+name: Heel
 options:
   bundleIdPrefix: com.example
 targets:
-  Go2Stick:
+  Heel:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
@@ -11,7 +11,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: Go2
+        CFBundleDisplayName: Heel
         CFBundleShortVersionString: "2.0.0"
         CFBundleVersion: "1"
         LSRequiresIPhoneOS: true
@@ -32,7 +32,7 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.go2app  # set your own
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.heel  # set your own
         DEVELOPMENT_TEAM: ""  # set your own Apple team ID
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "6.0"

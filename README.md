@@ -1,5 +1,6 @@
-<!-- TODO(Isaiah): final project name. "go2-open" is a working name. -->
-# go2-open
+# Heel
+
+iPhone + Mac control for the Unitree Go2, with a Claude agent that can find things.
 
 An iPhone app and a Mac hub for driving a Unitree Go2 over its local WebRTC link.
 
@@ -156,13 +157,13 @@ app. More options: `python -m go2hub --help` and `go2hub/README.md`.
 cd ios
 # edit project.yml: set DEVELOPMENT_TEAM to your Apple team ID and PRODUCT_BUNDLE_IDENTIFIER to your own id
 xcodegen generate
-open Go2Stick.xcodeproj         # run on your iPhone
+open Heel.xcodeproj             # run on your iPhone
 ```
 
 Compile check without signing (no device, no Simulator):
 
 ```sh
-xcodebuild -project ios/Go2Stick.xcodeproj -scheme Go2Stick -destination 'generic/platform=iOS' \
+xcodebuild -project ios/Heel.xcodeproj -scheme Heel -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO build
 ```
 

@@ -4,7 +4,7 @@ import Security
 /// Hub pairing codes in the Keychain, one per hub (keyed by Bonjour name, else host:port).
 /// This device only, available after first unlock. Never logged.
 nonisolated enum PairingStore {
-    private static let service = "com.example.go2app.hubcode"
+    private static let service = "com.example.heel.hubcode"
 
     static func key(for a: HubAddress) -> String { a.name ?? "\(a.host):\(a.port)" }
 
