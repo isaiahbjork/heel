@@ -24,7 +24,7 @@ PAIR_LOCK_S = 60.0  # ... lock pilot pairing for this long
 class Client:
     cid: str
     name: str = "anon"
-    role: str = "viewer"  # "pilot" | "viewer" | "planner" (DimOS; PROTOCOL.md "DimOS planner") | "agent" (go2agent)
+    role: str = "viewer"  # "pilot" | "viewer" | "planner" (DimOS; PROTOCOL.md "DimOS planner") | "agent" (go2agent) | "watch" (external task source, e.g. a Watch camera: agent_task / agent_cancel only)
 
 
 def _clamp(v, cap: float) -> float:
@@ -83,7 +83,7 @@ class Safety:
         want = role
         if role in ("planner", "agent") and any(o.role == role and o.cid != cid for o in self.clients.values()):
             want = "viewer"  # at most one planner, one agent
-        if want not in ("pilot", "planner", "agent"):
+        if want not in ("pilot", "planner", "agent", "watch"):  # watch: external task source (agenthook.WATCH_ALLOWED)
             c.role = "viewer"
         elif not self.code_required:
             c.role = want

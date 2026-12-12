@@ -38,6 +38,7 @@ struct Go2App: App {
                 .preferredColorScheme(scheme)
                 .tint(Tok.textPrimary)
                 .onAppear {
+                    Go2Model.preload()  // the jointed dog for the 3D views, parsed off the main thread
                     discovery.start()
                     autoConnect()
                     if let t = ProcessInfo.processInfo.environment["GO2SELFTEST"] { Task { await SelfTest.run(hub, mode: t) } }
@@ -104,7 +105,7 @@ struct Go2App: App {
 
 /// Screens. Home holds the mode tiles; each mode is a full screen with a back button.
 enum Screen: String, CaseIterable {
-    case home, drive, navigate, scan, actions, inspect, space, ask
+    case home, drive, navigate, scan, actions, inspect, space, ask, watch
 }
 
 /// UI state shared by every screen: which screen, the expanded status card, the command card, sheets.
@@ -121,6 +122,8 @@ final class AppUI {
     var pairingDismissed = false
     var showLink = false
     var paramItem: ActionItem?
+    /// External camera open full screen (from Home). GO2CAM=<id> opens it at launch (tests / screenshots).
+    var cameraFull: CameraRef? = ProcessInfo.processInfo.environment["GO2CAM"].map(CameraRef.init)
     var confirmItem: ActionItem?
     /// Short-lived hint ("Hold Back flip for 1 second"), shown on the command result line.
     var hint: (text: String, at: Date)?
@@ -153,7 +156,7 @@ struct Root: View {
         .onChange(of: ui.screen) { _, s in Orientation.lock(s == .drive ? .landscape : .portrait) }
         .onChange(of: hub.address) { _, a in
             ui.pairingDismissed = false
-            if a == nil { Orientation.lock(.portrait) } else if ui.screen == .drive { Orientation.lock(.landscape) }
+            if a == nil { ui.cameraFull = nil; Orientation.lock(.portrait) } else if ui.screen == .drive { Orientation.lock(.landscape) }
         }
         // One-time code: ask when the hub needs one and made us a viewer, or when a stored code was refused.
         .onChange(of: hub.needsPairing) { _, need in if need && (!ui.pairingDismissed || hub.codeRejected) { ui.showPairing = true } }
@@ -162,6 +165,7 @@ struct Root: View {
         .sheet(isPresented: $ui.showLink) { LinkDetails().presentationDetents([.medium, .large]) }
         .sheet(item: $ui.paramItem) { ActionParamSheet(item: $0) }
         .sheet(item: $ui.confirmItem) { DangerConfirmSheet(item: $0) }
+        .fullScreenCover(item: $ui.cameraFull) { CameraFullView(id: $0.id) }
         // GO2TOUR=drive:4,home:4,navigate:4 walks the screens through ui.go, the path the tiles and back button take
         // (tests: orientation switches without a finger).
         .task {
@@ -193,6 +197,7 @@ struct Root: View {
         case .inspect: InspectView()
         case .space: SpaceView()
         case .ask: AskView()
+        case .watch: WatchView()
         }
     }
 }

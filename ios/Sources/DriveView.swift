@@ -8,6 +8,9 @@ struct DriveView: View {
     // GO2VIEW=lidar in the launch env opens on the LiDAR view (tests / screenshots).
     @State private var lidarMain = ProcessInfo.processInfo.environment["GO2VIEW"] == "lidar"
     @State private var recenter = 0
+    /// Video source for the video panel (main or picture-in-picture): "" = the dog camera, else an external
+    /// camera id (contract "External cameras"). Kept across launches. GO2DRIVEVIDEO=<id> sets it (tests).
+    @AppStorage("go2.driveVideoSource") private var videoSource = ProcessInfo.processInfo.environment["GO2DRIVEVIDEO"] ?? ""
 
     var body: some View {
         GeometryReader { geo in
@@ -59,7 +62,10 @@ struct DriveView: View {
                     .frame(maxWidth: 420, alignment: .leading)
                 }
                 Spacer(minLength: 0)
-                pip(width: pipW)
+                VStack(alignment: .trailing, spacing: 0) {
+                    pip(width: pipW)
+                    CameraSourceMenu(selection: $videoSource)
+                }
             }
             Spacer(minLength: DS.Space.s2)
             HStack(alignment: .bottom, spacing: Self.stickGap) {
@@ -102,11 +108,20 @@ struct DriveView: View {
             .strokeBorder(Tok.textOnScrim.opacity(0.35), lineWidth: 1))
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: DS.Motion.base)) { lidarMain.toggle() } }
-        .accessibilityLabel(lidarMain ? "Video, tap to make it large" : "LiDAR, tap to make it large")
+        .accessibilityLabel(lidarMain ? "\(videoName), tap to make it large" : "LiDAR, tap to make it large")
         .accessibilityAddTraits(.isButton)
     }
 
-    private var videoPanel: some View {
+    private var videoName: String {
+        videoSource.isEmpty ? "Video" : (hub.camera(videoSource)?.title ?? "Camera")
+    }
+
+    /// The picked source: the dog camera, or an external camera (streams only while this panel is on screen).
+    @ViewBuilder private var videoPanel: some View {
+        if videoSource.isEmpty { dogVideoPanel } else { CameraPanel(id: videoSource) }
+    }
+
+    private var dogVideoPanel: some View {
         ZStack {
             Tok.bgScrim
             if let img = hub.video {

@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- Dev viewer for the Go2 model (not product UI): /web/models/view.html?pose=stand|lie|bent|zero&az=deg&bg=light|dark -->
+<html><head><meta charset="utf-8"><title>Go2 model check</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}</style>
+<script type="importmap">{ "imports": { "three": "/web/vendor/three-0.186.0/three.module.js" } }</script>
+</head><body>
+<script type="module">
+import * as THREE from "three";
+import { loadGo2 } from "/web/go2model.js";
+const P = new URLSearchParams(location.search);
+const r = new THREE.WebGLRenderer({ antialias: true });
+r.setSize(innerWidth, innerHeight);
+document.body.appendChild(r.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(P.get("bg") === "dark" ? 0x16181c : 0xeef0f2); // design-ok: dev viewer
+const cam = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 50);
+cam.up.set(0, 0, 1);
+const az = (+P.get("az") || 35) * Math.PI / 180;
+const d = +P.get("d") || 1.5;
+cam.position.set(d * Math.cos(az), d * Math.sin(az), d * 0.5);
+cam.lookAt(0, 0, 0.18);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.6)); // design-ok: dev viewer
+const sun = new THREE.DirectionalLight(0xffffff, 1.8); sun.position.set(-2, -3, 5); scene.add(sun); // design-ok: dev viewer
+const grid = new THREE.GridHelper(2, 20); grid.rotation.x = Math.PI / 2; scene.add(grid);
+const dog = await loadGo2();
+const pose = P.get("pose") || "stand";
+const q = pose === "zero" ? new Array(12).fill(0)
+  : pose === "bent" ? [0.3, 0.2, -2.2, -0.3, 1.3, -1.0, 0.1, 1.0, -2.5, -0.1, 0.6, -1.0]
+  : dog.rig.poses[pose].q;
+const z = pose === "zero" ? 0.45 : pose === "bent" ? 0.3 : dog.rig.poses[pose].base_z;
+dog.setJoints(q, null, true);
+if (P.get("side") === "double") dog.root.traverse((o) => { if (o.material) o.material.side = THREE.DoubleSide; });
+const g = new THREE.Group(); g.add(dog.root); g.position.z = z; scene.add(g);
+r.render(scene, cam);
+document.title = "ready";
+</script></body></html>

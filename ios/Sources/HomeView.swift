@@ -27,6 +27,7 @@ struct HomeView: View {
                 .padding(.bottom, DS.Space.s3)
             }
             .scrollIndicators(.hidden)
+            .scrollClipDisabled()  // the glass tiles' edge light was cut off at the scroll view's sides (hard vertical edges)
         }
     }
 
@@ -60,10 +61,14 @@ struct HomeView: View {
     private var tiles: some View {
         GlassGroup(spacing: DS.Space.s3) {
             VStack(spacing: DS.Space.s3) {
+                CameraRows()
                 ModeTile(icon: "gamecontroller", title: "Drive", detail: driveDetail, tone: driveTone, wide: true) { ui.go(.drive) }
                 ModeTile(icon: "cube.transparent", title: "Map", detail: mapDetail, tone: mapTone, wide: true) { ui.go(.space) }
                 ModeTile(icon: "text.bubble", title: "Ask", detail: hub.isConnected ? askDetail : "Not connected",
                          tone: hub.isConnected ? hub.agent.statusTone : .neutral, wide: true) { ui.go(.ask) }
+                if !hub.state.cameras.isEmpty {
+                    ModeTile(icon: "eye", title: "Watch", detail: "Camera rules: on / off, add", tone: .neutral, wide: true) { ui.go(.watch) }
+                }
                 if hub.isConnected && (hub.dimosNeedsStart || (!hub.dimosOn && hub.hubRunsDimos)) { DimosLine(showOffline: true) }
                 HStack(spacing: DS.Space.s3) {
                     ModeTile(icon: "map", title: "Navigate", detail: navDetail, tone: navTone) { ui.go(.navigate) }

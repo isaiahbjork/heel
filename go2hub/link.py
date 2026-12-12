@@ -263,9 +263,7 @@ class RealLink(_MoveVia):
             await asyncio.wait_for(soc_seen.wait(), 4.0)
         except asyncio.TimeoutError:
             log.warning("no lowstate within 4 s; battery unknown")
-        if self.soc is not None and self.soc < self.min_soc:
-            await self.disconnect()
-            raise LowBattery(f"battery {self.soc}% < {self.min_soc}%: not staying connected")
+        # No battery limit on the link: a low dog still has to be driven home; the dog lies down by itself.
 
         if self.want_lidar:
             try:
@@ -366,8 +364,10 @@ class RealLink(_MoveVia):
                     await self.disconnect()
                     await self.connect()
                     log.info("link up to %s", self.ip)
-                except LowBattery:
-                    raise
+                except LowBattery as e:  # stay up (app/cockpit keep working), retry: the dog may go on the charger
+                    log.error("%s; retry in 30 s", e)
+                    await asyncio.sleep(30)
+                    continue
                 except RobotBusyError:
                     log.warning("dog busy (another WebRTC client, e.g. the Unitree app); retry in 10 s")
                     await asyncio.sleep(10)
@@ -491,8 +491,13 @@ def view_state_topics(st: dict):
            ("rt/utlidar/robot_pose", {"pose": {"position": {"x": x, "y": y, "z": z},
                                                "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2),
                                                                "w": math.cos(yaw / 2)}}})]
+    low = {}
     if st.get("battery_pct") is not None:
-        out.append(("rt/lf/lowstate", {"bms_state": {"soc": st["battery_pct"]}}))
+        low["bms_state"] = {"soc": st["battery_pct"]}
+    if isinstance(st.get("joints"), list) and len(st["joints"]) == 12:
+        low["motor_state"] = [{"q": q} for q in st["joints"]]
+    if low:
+        out.append(("rt/lf/lowstate", low))
     return out
 
 
@@ -601,6 +606,18 @@ class ReplayLink(_MoveVia):
 
     async def disconnect(self):
         pass
+
+
+def read_joints(d) -> list | None:
+    """12 joint angles (rad) from rt/lf/lowstate motor_state[i].q, Unitree motor order FR, FL, RR, RL x (hip, thigh,
+    calf) (contract: docs/PROTOCOL.md "joints"). None unless all 12 are finite numbers. UNVERIFIED on the Air."""
+    ms = d.get("motor_state") if isinstance(d, dict) else None
+    if not isinstance(ms, list) or len(ms) < 12:
+        return None
+    q = [m.get("q") if isinstance(m, dict) else None for m in ms[:12]]
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in q):
+        return None
+    return [round(float(v), 4) for v in q]
 
 
 def read_temps(d) -> dict | None:

@@ -30,7 +30,8 @@ rule lives in the hub.
   (`go2hub/actions.py`), each with a risk level; dangerous ones need a hold-to-confirm.
 - **Safety.** One controller at a time, 6-digit pairing code before a phone can drive, Stop (tap: StopMove,
   latched), Kill (hold 1 s: StopMove + Damp, latched), fall auto-kill from IMU tilt, link-loss stop, read-only
-  unless the hub runs with `--allow-motion`, battery floor.
+  unless the hub runs with `--allow-motion`. No battery cut-off in the hub: a low dog still has to be driven home,
+  and the dog lies down by itself when it must.
 - **Obstacle brake.** A hub-side brake on a 2D obstacle memory built from the dog's LiDAR: the footprint is swept
   along the commanded twist and speed ramps down to a stop near obstacles; reversing into space the LiDAR has not
   seen is capped. A "Tight" mode for hallways.
@@ -49,6 +50,27 @@ rule lives in the hub.
   (`go2agent/`) gets tools for the map image, camera frames, memory search, look-around turns, go-to, small nudges,
   clearance and object localization, and runs search tasks ("find the orange ball") from a chat in the app. A
   "found" must cite a live camera frame; the position comes from LiDAR / ground-plane geometry, not from the model.
+  Long trips to targets that are not certain run in legs with a route check: a big detour or a route mostly over
+  unmapped floor stops for a look at the map first, and a near goal behind a recorded wall or fence is not sent.
+  After a sit the agent stands the dog with RiseSit (StandUp after lying down).
+- **3D Go2 model.** A rigged, decimated Unitree Go2 (MuJoCo Menagerie, BSD-3) stands in the LiDAR views of the
+  cockpit (three.js, `go2hub/web/models/go2/`) and the app (SceneKit, `ios/Resources/Go2Model/`). The hub sends the
+  12 joint angles and body roll / pitch / yaw in `state.joints` / `state.rpy`, so the model moves with the dog.
+- **Full map in the cockpit.** The hub's accumulated LiDAR map (`GET /map/cloud`) is drawn muted under the live
+  frame, with a Live only / Full map toggle, a saved-map menu with read-only preview, and a camera view switcher.
+- **Fixed cameras via [Watch](https://github.com/isaiahbjork/watch).** Watch (separate project) registers USB / RTSP
+  / MJPEG cameras with the hub (`go2hub/cameras.py`; the hub can start Watch itself, `go2hub/watchproc.py`). The
+  cockpit and the app show them next to the dog camera (picture tiles on Home, full-screen view, Drive source
+  menu), with detection boxes and event pins on the map. The agent can look through them too (`camera_view`,
+  `camera_events`, `go2agent/extcams.py`).
+- **Rules.** Standing orders in plain words ("nobody should be in the yard today; if someone is, send the dog to
+  photograph them"): Watch checks its cameras around the clock and, when a rule fires, notifies or sends the dog,
+  which plans the trip under its normal rules and photographs the thing from 2-3 m. Rules are listed, switched
+  on / off and added from the cockpit's rules card and the app's Watch screen (`/watch/*` proxied through the hub).
+- **Reports + PDF.** Every finished agent task (Ask or Watch) leaves a report: trigger snapshot, result, the dog's
+  photos, the timeline (`go2hub/reports.py`, `GET /reports`, `GET /reports/<id>.pdf` via headless Chrome). The
+  app's Watch screen lists them with tap-to-zoom photos and Export PDF, and posts local notifications when a rule
+  fires and when a report is ready.
 
 The full message contract, with the reasons behind each rule, is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
@@ -58,12 +80,14 @@ The full message contract, with the reasons behind each rule, is in [`docs/PROTO
 flowchart LR
   dog["Unitree Go2<br/>(WebRTC, LocalSTA)"]
   subgraph mac["Mac"]
-    hub["go2hub<br/>link, safety, brake, fall,<br/>actions, merged map, memory"]
+    hub["go2hub<br/>link, safety, brake, fall, actions,<br/>merged map, memory, joints,<br/>cameras, reports"]
     dimos["go2dimos<br/>DimOS 0.0.14 costmap + A*,<br/>teleop guard, recovery"]
     agent["go2agent<br/>Claude tool loop"]
     cockpit["Browser cockpit<br/>(go2hub/web)"]
+    watch["Watch<br/>(separate repo)<br/>fixed cameras, rules"]
   end
-  phone["iPhone app (ios/)<br/>drive, navigate, scan, ask"]
+  cams["USB / RTSP / MJPEG<br/>cameras"]
+  phone["iPhone app (ios/)<br/>drive, navigate, scan, ask,<br/>cameras, rules, reports"]
   claude[("Anthropic API")]
 
   dog <-->|"video, LiDAR, state / sport commands"| hub
@@ -72,17 +96,20 @@ flowchart LR
   agent <--> claude
   phone <-->|"HTTP + WS, Bonjour _go2hub._tcp"| hub
   cockpit <-->|"HTTP + WS"| hub
+  cams --> watch
+  watch <-->|"register cameras, events / WS role=watch: agent_task;<br/>/watch/* rules proxy"| hub
 ```
 
-Only the hub talks to the dog. DimOS and the agent are hub clients that the hub starts and supervises as child
-processes; neither can bypass the hub's lease, caps, brake, pairing or latches.
+Only the hub talks to the dog. DimOS, the agent and Watch are hub clients that the hub starts and supervises as
+child processes; none of them can bypass the hub's lease, caps, brake, pairing or latches. Phones and browsers
+reach the fixed cameras, rules and reports only through the hub (same pairing, same host:port).
 
 ## Repository layout
 
 | Path | What |
 |---|---|
 | `go2hub/` | The hub (Python, asyncio + aiohttp). `python -m go2hub`. Tests in `go2hub/tests/`. |
-| `go2hub/web/` | Browser cockpit served by the hub at `/` (vanilla JS, vendored three.js). |
+| `go2hub/web/` | Browser cockpit served by the hub at `/` (vanilla JS, vendored three.js); Go2 model in `web/models/`. |
 | `go2dimos/` | DimOS glue: hub link, planner, blueprint, teleop guard, stuck recovery, test doubles. |
 | `go2agent/` | Claude agent: tools, prompt, detector, locate / goal snapping, chat persistence. |
 | `go2scan/` | Phone-scan sim checks and the printable AprilTag (`go2scan/tag/`). |
@@ -191,6 +218,16 @@ The Python tests use replay captures generated on the fly, the sim dog and a scr
 robot, no API key, no network. A few tests run only against local real-dog recordings, which are not in this repo,
 and skip otherwise.
 
+## Fixed cameras: Watch
+
+[Watch](https://github.com/isaiahbjork/watch) (separate project, Apache-2.0) turns a fixed camera (USB webcam,
+RTSP/MJPEG security camera) into a camera that can send the dog to look. It reads the dog's pose from the hub as a
+viewer (for its ground calibration: an AprilTag on the dog's back, or clicked floor points), detects things on the
+ground, and asks the hub's agent to go and check: `hello role:"watch"`, then one `agent_task` ("Watch camera 'yard'
+saw ... at (x, y) ... go and look"). A `"watch"` client can only start tasks and cancel its own; the hub drops
+anything else it sends, and a camera never interrupts a task a person started. The agent plans the trip under its
+normal rules.
+
 ## Known limits
 
 - Pairing is the only authentication: a 6-digit code over plain WebSocket on the LAN, no TLS. Use a trusted network.
@@ -206,6 +243,8 @@ and skip otherwise.
   Dimensional team.
 - Thank you to [Dimensional](https://github.com/dimensionalOS/dimos) for the Unitree Go2 Air grant that made this
   project possible.
+- [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) `unitree_go2` (Unitree Robotics,
+  BSD-3-Clause) for the Go2 3D model.
 - [unitree_webrtc_connect](https://pypi.org/project/unitree_webrtc_connect/) for the Go2 WebRTC driver.
 - [three.js](https://threejs.org) (MIT) for the cockpit's 3D view, and
   [AprilRobotics/apriltag-imgs](https://github.com/AprilRobotics/apriltag-imgs) (BSD-2-Clause) for the tag pattern.

@@ -14,3 +14,8 @@ import pytest  # noqa: E402
 def _fresh_chats(tmp_path, monkeypatch):
     """Each test gets its own agent chat store (task ids repeat across tests: no accidental follow-ups)."""
     monkeypatch.setenv("GO2AGENT_CHATS", str(tmp_path / "chats"))
+
+import os as _os
+from pathlib import Path as _P
+# Plan only / Drive memory: never the real ~/.go2hub_dimos_mode from tests (hubs started here inherit this)
+_os.environ.setdefault("GO2HUB_MODE_FILE", str(_P(__file__).with_name(".pytest_cache") / "dimos_mode"))

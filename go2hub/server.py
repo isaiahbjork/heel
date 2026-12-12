@@ -5,11 +5,13 @@ Contract: docs/PROTOCOL.md ("Contract"). Endpoints:
   GET /video.mjpeg   multipart JPEG, at most 15 fps
   GET /snapshot.jpg  latest JPEG
   WS  /ws            state JSON 10 Hz, binary LiDAR ~5 Hz, control messages in
-  GET /map/cloud     merged site map for the phone's 3D view (go2view3d)
+  GET /map/cloud     merged site map for the phone's 3D view (go2view3d) and the cockpit; ?saved=<name> previews
   GET /dimos         the supervised DimOS process (go2view3d, go2hub/dimosproc.py)
+  /cameras/...       external fixed cameras (go2hub/cameras.py, PROTOCOL.md "External cameras (contract v1)")
 """
 import base64
 import asyncio
+import copy
 from pathlib import Path
 import json
 import logging
@@ -22,14 +24,15 @@ import numpy as np
 
 from aiohttp import WSMsgType, web
 
-from . import lidar
+from . import config, lidar
 from .actions import Actions
 from .agenthook import AgentHook
 from .brake import Brake
 from .fall import FallDetector
+from .link import read_joints
 from .memory import Memory
 from .phonescan import PhoneScan, come_to_me_goal
-from .sitemap import SiteMap, compose, inverse
+from .sitemap import NAME_RE as SAVED_NAME_RE, SiteMap, compose, inverse
 from .safety import Safety
 
 log = logging.getLogger("go2hub")
@@ -39,10 +42,13 @@ GRID_HZ = 2.0
 LIDAR_HZ = 5.0
 TICK_S = 0.02
 STALE_S = 1.0
+JOINTS_STALE_S = 3.0  # state.joints goes null when the last lowstate with motor_state is older than this
 TELE_WAIT_S = 0.10  # planner teleop guard: answer within this, else the brake
 GUARD_HOLD_S = 0.30  # a DimOS-guarded twist bypasses the brake this long (covers lease resends)
 MAP_CHECK_S = 0.5  # merged-map frame to the planner: on change, at most 2 Hz
 MAP_REFRESH_S = 10.0  # and a refresh
+CLOUD_TTL_S = 3.0  # GET /map/cloud answer reused this long while the map version is unchanged (live layer grows)
+CLOUD_SAVED_TTL_S = 30.0
 PRIOR_DOG_CLEAR_M = 0.8  # no map points this close to the dog (the phone scanned the dog itself)
 PLANNER_IDLE_RELEASE_S = 3.0  # DimOS holds control with no active goal this long after a goal -> released (R3)
 ACTIVE = ("planning", "driving", "blocked")
@@ -121,6 +127,7 @@ class Hub:
         self.pose_msg = None
         self.pose_t = 0.0
         self.battery = None
+        self.joints, self.joints_t = None, None  # 12 rad, LowState motor order; monotonic time of last good read
         self.transport_up = False
         self.jpeg = None
         self.jpeg_seq = 0
@@ -160,6 +167,8 @@ class Hub:
         self.prior_on = prior  # feed the planner the merged map
         self.map = SiteMap()
         self.map_lock = threading.Lock()
+        self._cloud_lock = asyncio.Lock()
+        self._cloud_cache: dict = {}  # key -> (map version, monotonic time, JSON body); see h_map_cloud
         self._map_sent = (-1, 0.0)  # (version sent to the planner, time)
         self._planner_fresh = False
         self._base_phone_version = -1  # phone alignment version whose scan is already in base
@@ -171,6 +180,11 @@ class Hub:
         self.memory = Memory(self)
         # Claude agent relay (PROTOCOL.md "Memory + agent"; go2hub/agenthook.py); agent.proc set by __main__
         self.agent = AgentHook(self)
+        from .cameras import Cameras
+        from .reports import Reports
+        self.reports = Reports(self)  # per-task report bundles (go2hub/reports.py)
+        self.cameras = Cameras(self)  # external fixed cameras (PROTOCOL.md "External cameras (contract v1)")
+        self.watch_proc = None  # go2hub.watchproc.WatchProc (set by __main__ with --watch on)
 
     # sink --------------------------------------------------------------------
     def on_topic(self, ts, topic, data):
@@ -180,11 +194,18 @@ class Hub:
             self.m_state.hit()
         elif topic == "rt/utlidar/robot_pose":
             self.pose_msg, self.pose_t = data, time.monotonic()
+        elif topic == "rt/lowstate":  # full-rate LowState: not subscribed by default (config.TOPICS_STATE); joints only
+            q = read_joints(data)
+            if q is not None:
+                self.joints, self.joints_t = q, time.monotonic()
         elif topic == "rt/lf/lowstate":
             try:
                 self.battery = data["bms_state"]["soc"]
             except (KeyError, TypeError):
                 pass
+            q = read_joints(data)
+            if q is not None:
+                self.joints, self.joints_t = q, time.monotonic()
 
     def on_lidar(self, ts, meta, raw):
         self.lidar_latest = (ts, meta, raw)
@@ -284,9 +305,16 @@ class Hub:
             self._brake_update()
             self.brake.limit(0.0, 0.0, 0.0)  # idle: show the nearest obstacle, active false
         v = s.get("velocity") or [0, 0, 0]
+        rpy = (s.get("imu_state") or {}).get("rpy")
+        rpy = [round(float(a), 4) for a in rpy] if isinstance(rpy, list) and len(rpy) == 3 and all(
+            isinstance(a, (int, float)) and math.isfinite(a) for a in rpy) else None
+        jage = None if self.joints_t is None else time.monotonic() - self.joints_t
         return {
             "t": "state",
             "pose": pose,
+            "rpy": rpy,
+            "joints": self.joints if jage is not None and jage < JOINTS_STALE_S else None,
+            "joints_age": None if jage is None else round(jage, 2),
             "vel": {"vx": float(v[0]), "vy": float(v[1]), "wz": float(s.get("yaw_speed", 0.0) or 0.0)},
             "mode": s.get("mode"),
             "body_height": s.get("body_height"),
@@ -310,11 +338,24 @@ class Hub:
             "memory": self.memory.summary(),
             "dimos_proc": self.dimos_info(),
             "agent": self.agent.summary(),
+            "cameras": self.cameras.summary(),
+            "watch": self.watch_summary(),
             "ts": time.time(),
         }
 
+    def watch_summary(self) -> dict | None:
+        """The supervised Watch process (go2hub/watchproc.py); None when the hub does not run it (not installed or
+        --watch off), so clients show nothing."""
+        w = self.watch_proc
+        if w is None:
+            return None
+        return {"state": w.state, "running": w.state == "running", "last_error": w.last_error,
+                "restarts": w.restarts, "url": f"http://127.0.0.1:{w.watch_port}/",
+                "cameras": sum(1 for c in self.cameras.cams.values() if c.id.startswith("watch-"))}
+
     def health(self) -> dict:
         return {
+            "watch": self.watch_summary(),
             "link": self.link_ok(),
             "dog_ip": getattr(self.link, "ip", None),
             "dog_ip_source": getattr(self.link, "ip_source", None),
@@ -631,6 +672,7 @@ class Hub:
             await asyncio.wait(list(self._streams), timeout=1.0)
 
     async def stop_loops(self):
+        await self.cameras.close()
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -644,31 +686,63 @@ class Hub:
         return web.json_response({"maps": SiteMap.listing()})
 
     async def h_map_cloud(self, req):
-        """Merged map for the phone's 3D view: points in M (z up) as base64 float16 xyz + a uint8 layer per point
-        (0 phone scan, 1 dog LiDAR earlier sessions, 2 dog LiDAR this session), thinned to `max` points."""
+        """Merged map for the phone's 3D view and the Mac cockpit: points in M (z up) as base64 float16 xyz + a
+        uint8 layer per point (0 phone scan, 1 dog LiDAR earlier sessions, 2 dog LiDAR this session), thinned to
+        `max` points. `?saved=<name>`: a saved map read from disk for preview (not loaded, T_M_odom null).
+        Answers are cached per (map, version, max) for CLOUD_TTL_S, so the phone and the cockpit polling the
+        growing live layer share one build; the build runs off the event loop on a snapshot (map_lock held only
+        to copy array references)."""
         try:
             n = max(1000, min(200000, int(req.query.get("max", 80000))))
         except ValueError:
             n = 80000
+        saved = req.query.get("saved")
+        if saved is not None and not SAVED_NAME_RE.match(saved):
+            return web.json_response({"error": "bad map name"}, status=400)
+        key = ("saved", saved, n) if saved is not None else ("live", self.map.name, n)
+        async with self._cloud_lock:  # one build at a time; waiters reuse its answer
+            now = time.monotonic()
+            hit = self._cloud_cache.get(key)
+            ver = self.map.version if saved is None else None
+            if hit and hit[0] == ver and now - hit[1] < (CLOUD_SAVED_TTL_S if saved is not None else CLOUD_TTL_S):
+                return web.Response(body=hit[2], content_type="application/json", headers={"Cache-Control": "no-store"})
 
-        def build():
-            with self.map_lock:
-                pts, lay, res = self.map.cloud(n)
-                summ = self.map.summary()
-            return pts, lay, res, summ
-        pts, lay, res, summ = await asyncio.to_thread(build)
-        ground = None
-        a = self.map.m_from_odom
-        if a is not None and self.link_ok():
-            pose, _ = self.current_pose()
-            ground = round(self._ground_z(pose) + a.z, 3)
-        return web.json_response({
-            "name": summ["name"], "version": summ["version"], "localized": summ["localized"],
-            "T_M_odom": summ["T_M_odom"], "res": round(res, 3), "count": int(len(pts)),
-            "layers": {"base": int((lay == 0).sum()), "past": int((lay == 1).sum()), "live": int((lay == 2).sum())},
-            "ground_z": ground, "enc": "f16-b64",
-            "data": base64.b64encode(pts.astype("<f2").tobytes()).decode(),
-            "layer": base64.b64encode(lay.astype(np.uint8).tobytes()).decode()})
+            if saved is not None:
+                def build():
+                    m = SiteMap.load(saved)
+                    pts, lay, res = m.cloud(n)
+                    return pts, lay, res, m.summary()
+                try:
+                    pts, lay, res, summ = await asyncio.to_thread(build)
+                except (OSError, KeyError, ValueError):
+                    return web.json_response({"error": "no such map"}, status=404)
+                ground = None
+            else:
+                with self.map_lock:
+                    snap = copy.copy(self.map)  # arrays are replaced on change, never edited in place
+                    summ = snap.summary()
+                pts, lay, res = await asyncio.to_thread(snap.cloud, n)
+                ground = None
+                a = snap.m_from_odom
+                if a is not None and self.link_ok():
+                    pose, _ = self.current_pose()
+                    ground = round(self._ground_z(pose) + a.z, 3)
+
+            def encode():
+                return json.dumps({
+                    "name": summ["name"], "version": summ["version"], "localized": summ["localized"],
+                    "saved_preview": saved is not None,
+                    "T_M_odom": summ["T_M_odom"], "res": round(res, 3), "count": int(len(pts)),
+                    "total": summ["points"],
+                    "layers": {"base": int((lay == 0).sum()), "past": int((lay == 1).sum()), "live": int((lay == 2).sum())},
+                    "ground_z": ground, "enc": "f16-b64",
+                    "data": base64.b64encode(pts.astype("<f2").tobytes()).decode(),
+                    "layer": base64.b64encode(lay.astype(np.uint8).tobytes()).decode()}).encode()
+            body = await asyncio.to_thread(encode)
+            if len(self._cloud_cache) > 8:
+                self._cloud_cache.clear()
+            self._cloud_cache[key] = (summ["version"] if saved is None else None, time.monotonic(), body)
+        return web.Response(body=body, content_type="application/json", headers={"Cache-Control": "no-store"})
 
     async def h_dimos(self, req):
         return web.json_response(self.dimos_info())
@@ -830,7 +904,7 @@ class Hub:
             return
         log.info("dimos_mode %s from %s", mode, self._name(cid))
         try:  # remembered across hub restarts (a restart used to drop the operator back to Plan only)
-            (Path.home() / ".go2hub_dimos_mode").write_text(mode)
+            config.mode_file().write_text(mode)
         except OSError:
             pass
         if self.planner and (mode != self.dimos_proc.mode or self.safety.controller == self.planner):
@@ -1171,13 +1245,43 @@ class Hub:
         out = (out[0], out[1], inp[2])
         self.safety.move(cid, *out)
 
+    async def h_audio(self, req):
+        """Loopback only: the dog's audiohub (rt/api/audiohub/request). POST {api_id, parameter?} -> the dog's reply.
+        1001 = list audio files (a reply means the speaker API answers), 1002 = play one {unique_id}."""
+        if req.remote not in ("127.0.0.1", "::1"):
+            return web.json_response({"ok": False, "reason": "loopback only"}, status=403)
+        if not self.link or not getattr(self.link, "connected", False):
+            return web.json_response({"ok": False, "reason": "no dog link"}, status=503)
+        body = await req.json()
+        try:
+            ans = await self.link.request("rt/api/audiohub/request", int(body["api_id"]), body.get("parameter"), timeout=5)
+        except Exception as e:  # noqa: BLE001 - debug probe
+            return web.json_response({"ok": False, "reason": f"{type(e).__name__}: {e}"}, status=502)
+        return web.json_response({"ok": True, "reply": ans}, dumps=lambda o: json.dumps(o, default=str))
+
+    async def h_agent_drain(self, req):
+        """Deploy helper (loopback only): POST /agent/drain?s=90 -> refuse new agent tasks for s seconds (s=0 ends it)
+        and answer {draining, busy, controller, drain_s} in the same step. Restart the hub only on busy false
+        (go2hub/safe_restart.py)."""
+        if req.remote not in ("127.0.0.1", "::1"):
+            return web.json_response({"ok": False, "reason": "loopback only"}, status=403)
+        try:
+            sec = float(req.query.get("s", "90"))
+        except ValueError:
+            return web.json_response({"ok": False, "reason": "bad s"}, status=400)
+        if not math.isfinite(sec):
+            return web.json_response({"ok": False, "reason": "bad s"}, status=400)
+        return web.json_response({"ok": True, **self.agent.drain(sec)})
+
     def app(self) -> web.Application:
         a = web.Application()
         a.add_routes([web.get("/health", self.h_health), web.get("/snapshot.jpg", self.h_snapshot),
                       web.get("/video.mjpeg", self.h_mjpeg), web.get("/ws", self.h_ws),
                       web.get("/actions", self.h_actions),
                       web.get("/maps", self.h_maps), web.get("/map/cloud", self.h_map_cloud),
-                      web.get("/dimos", self.h_dimos)])
+                      web.get("/dimos", self.h_dimos), web.post("/agent/drain", self.h_agent_drain), web.post("/audio", self.h_audio)])
+        a.add_routes(self.cameras.routes())
+        a.add_routes(self.reports.routes())
         self.memory.routes(a)
         # Mac cockpit (go2cockpit lane): GET / -> web/index.html, assets under /web/
         from pathlib import Path
@@ -1186,6 +1290,13 @@ class Hub:
         async def h_index(req):
             return web.FileResponse(web_dir / "index.html", headers={"Cache-Control": "no-store"})
         a.add_routes([web.get("/", h_index), web.static("/web", web_dir)])
+
+        async def no_cache_web(req, resp):
+            # browsers revalidate /web assets every load (a cached old lidar.js once hid a new feature);
+            # aiohttp's static handler answers If-Modified-Since with 304, so this costs one tiny round trip
+            if req.path.startswith("/web/") and "Cache-Control" not in resp.headers:
+                resp.headers["Cache-Control"] = "no-cache"
+        a.on_response_prepare.append(no_cache_web)
         if self.mode == "sim":  # sim dog only: inject obstacles, read clearance (PROTOCOL.md "Sim dog")
             async def h_sim_box(req):
                 return web.json_response(self.link.add_box(await req.json()))

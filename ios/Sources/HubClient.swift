@@ -38,6 +38,13 @@ struct RobotState: Decodable, Equatable {
     var tight: Bool?
     /// Standing height of the body above the feet, m (state.body_height). Floor z = pose.z - body_height.
     var bodyHeight: Double?
+    /// The 12 joint angles, rad, Unitree LowState motor order (FR hip/thigh/calf, FL, RR, RL) (state.joints);
+    /// nil when the hub has none or the list is not 12 finite numbers. `jointsAge` = seconds since the hub got them.
+    /// On the dog they come from rt/lf/lowstate at ~1 Hz (contract "Go2 3D model + joint angles").
+    var joints: [Double]?
+    var jointsAge: Double?
+    /// Body roll / pitch, rad, from state.rpy (sportmodestate imu_state.rpy); nil when missing.
+    var roll: Double?, pitch: Double?
     /// DimOS planner summary (contract: state.dimos), nil when no planner is connected.
     var dimos: DimosSummary?
     struct DimosSummary: Decodable, Equatable {
@@ -140,10 +147,14 @@ struct RobotState: Decodable, Equatable {
         enum K: String, CodingKey { case name, localized, method, points, version, has_phone_frame, T_M_odom }
     }
 
+    /// External cameras (contract "External cameras (contract v1)": state.cameras); [] when none or on older hubs.
+    var cameras: [ExternalCamera] = []
+
     init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
         pose = (try? c.decodeIfPresent(Pose.self, forKey: .pose)) ?? Pose()
+        cameras = (try? c.decodeIfPresent(LossyList<ExternalCamera>.self, forKey: .cameras))?.items ?? []
         dimosProc = try? c.decodeIfPresent(DimosProc.self, forKey: .dimos_proc)
         map = try? c.decodeIfPresent(MapSummary.self, forKey: .map)
         phone = try? c.decodeIfPresent(PhoneSummary.self, forKey: .phone)
@@ -161,9 +172,14 @@ struct RobotState: Decodable, Equatable {
         avoid = try? c.decodeIfPresent(Bool.self, forKey: .avoid)
         tight = try? c.decodeIfPresent(Bool.self, forKey: .tight)
         bodyHeight = c.num(.body_height)
+        if let q = try? c.decodeIfPresent([Double].self, forKey: .joints), q.count == 12, q.allSatisfy(\.isFinite) { joints = q }
+        jointsAge = c.num(.joints_age)
+        if let r = try? c.decodeIfPresent([Double].self, forKey: .rpy), r.count == 3, r[0].isFinite, r[1].isFinite {
+            roll = r[0]; pitch = r[1]
+        }
         dimos = try? c.decodeIfPresent(DimosSummary.self, forKey: .dimos)
     }
-    enum K: String, CodingKey { case pose, mode, battery_pct, link, controller, estop, dog_link, avoid, tight, body_height, dimos, stop, fallen, fall, stance, dimos_proc, map, phone }
+    enum K: String, CodingKey { case pose, mode, battery_pct, link, controller, estop, dog_link, avoid, tight, body_height, dimos, stop, fallen, fall, stance, dimos_proc, map, phone, joints, joints_age, rpy, cameras }
 }
 
 /// Planner status as DimOS sends it through the hub (contract: `{"t":"dimos", ...}`).
@@ -234,6 +250,12 @@ final class HubClient {
     let navMap = NavMap()
     /// Memory + agent (contract v1): agent state + feed, places, memory hits, coverage, frame photos.
     let agent = AgentStore()
+    /// External camera detections (contract `camera_event`), newest last, at most 50. Not drawn yet.
+    private(set) var cameraEvents: [CameraEvent] = []
+    /// Bumped on every `report_ready` (a finished agent task's report, go2hub/reports.py).
+    private(set) var reportsVersion = 0
+    /// One MJPEG reader per external camera, created on first use; each streams only while a view holds it.
+    @ObservationIgnored private var cameraFeeds: [String: CameraFeed] = [:]
     /// Extra handlers for message types this client doesn't know, keyed by `t` (other lanes, e.g. go2scan).
     /// Called on the main actor with the raw JSON.
     @ObservationIgnored var onMessage: [String: @MainActor (Data) -> Void] = [:]
@@ -364,6 +386,9 @@ final class HubClient {
         ws = nil
         wsSession = nil
         mjpeg.stop()
+        for f in cameraFeeds.values { f.shutdown() }
+        cameraFeeds.removeAll()
+        cameraEvents.removeAll()
         address = nil
         phase = .idle
         state = RobotState()
@@ -462,6 +487,16 @@ final class HubClient {
             return
         }
         if tag.t == "action_result" { actions.apply(result: d); return }
+        if tag.t == "report_ready" {
+            // hub (go2hub/reports.py): a finished task's report bundle is on disk -> the Watch screen reloads its list
+            struct R: Decodable { let id: String; let kind: String?; let title: String?; let status: String? }
+            if let r = try? JSONDecoder().decode(R.self, from: d) {
+                reportsVersion += 1
+                if r.kind == "watch" { WatchNotify.reportReady(id: r.id, title: r.title, status: r.status) }
+            }
+            onMessage[tag.t]?(d)
+            return
+        }
         if tag.t == "agent_event" { agent.apply(event: d); onMessage[tag.t]?(d); return }
         if tag.t == "agent_chats" { agent.apply(chats: d); return }
         if tag.t == "agent_chat" { agent.apply(chatHistory: d); return }
@@ -477,6 +512,15 @@ final class HubClient {
         if tag.t == "dimos", let st = try? JSONDecoder().decode(DimosStatus.self, from: d) {
             if st != dimosStatus { dimosStatus = st }
             if st.goal != nil || ["offline", "idle", "arrived", "failed"].contains(st.status) { sentGoal = nil }
+            return
+        }
+        if tag.t == "camera_event" {
+            if let e = try? JSONDecoder().decode(CameraEvent.self, from: d) {
+                cameraEvents.append(e)
+                if cameraEvents.count > 50 { cameraEvents.removeFirst(cameraEvents.count - 50) }
+                if e.rule != nil { WatchNotify.ruleFired(e) }
+            }
+            onMessage[tag.t]?(d)
             return
         }
         if tag.t == "state", let s = try? JSONDecoder().decode(RobotState.self, from: d) {
@@ -512,6 +556,19 @@ final class HubClient {
     private func startVideo() {
         guard let url = address?.url("http", "/video.mjpeg") else { return }
         mjpeg.start(url: url)
+    }
+
+    // MARK: external cameras (contract "External cameras (contract v1)")
+
+    func camera(_ id: String) -> ExternalCamera? { state.cameras.first { $0.id == id } }
+
+    /// The reader for one external camera. It streams only while a view holds it (`.streamsCamera`), so the
+    /// phone pulls a camera over WiFi only while it is on screen.
+    func cameraFeed(_ id: String) -> CameraFeed {
+        if let f = cameraFeeds[id] { return f }
+        let f = CameraFeed(id: id) { [weak self] in self?.address?.url("http", CameraPaths.video(id)) }
+        cameraFeeds[id] = f
+        return f
     }
 
     @ObservationIgnored private var videoRetry: Task<Void, Never>?

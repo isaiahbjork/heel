@@ -38,13 +38,18 @@ log = logging.getLogger("go2hub.agent")
 AGENT_TURN_WZ = float(os.environ.get("GO2HUB_AGENT_TURN_WZ", "0.6"))  # rad/s; above the turn deadband (GO2DIMOS_MIN_WZ 0.5)
 AGENT_TURN_MAX = math.radians(120)  # one turn step at most
 AGENT_TURN_TOL = math.radians(5)
-AGENT_ACTIONS = ("stand", "lie_down", "sit_down", "euler")  # the agent's pose / tilt tools, nothing else
+AGENT_ACTIONS = ("stand", "rise_sit", "lie_down", "sit_down", "euler")  # the agent's pose / tilt tools, nothing else
+DRAIN_S = 90.0  # POST /agent/drain: refuse new agent tasks this long (a restart is coming)
 AGENT_TILT_MAX = math.radians(20)
 NUDGE_MAX_M = 0.4  # agent_nudge: small moves without a DimOS goal (e.g. "back up 0.3 m, then turn")
 NUDGE_MAX_YAW = math.radians(90)
 NUDGE_V = 0.2  # m/s, both axes
 NUDGE_STALL_S = 1.5  # no progress this long (the brake stopped it) = done, not ok
 PASS = ("hello", "ping", "memory_query", "tag_place", "untag_place")  # handled by the normal / memory handlers
+# Role "watch" (an external task source such as a Watch camera, github.com/isaiahbjork/watch; PROTOCOL.md "External cameras"): paired
+# like a pilot, but it can only start agent tasks and cancel its OWN task. Everything else it sends is dropped: no
+# move, goal, action, control, stop/estop, settings, map or memory writes.
+WATCH_ALLOWED = ("hello", "ping", "agent_task", "agent_cancel", "agent_chats", "agent_chat_get")
 
 
 def _wrap(a: float) -> float:
@@ -64,6 +69,7 @@ class AgentHook:
         self.armed = False
         self.goal_id: int | None = None  # the hub goal id of the agent's latest goal
         self.task_id = None  # id of the armed task
+        self.task_src = None  # cid that started the armed task (role watch may cancel only its own)
         self.task_chat: str | None = None  # its chat: a pilot's agent_task in THIS chat while armed = a follow-up
         # ids of follow-up messages forwarded while armed: if the task ends before Claude reads one, the agent starts
         # it as the next task in the chat (agent_status working with that id) and the hook re-arms for it. Any cancel
@@ -71,6 +77,7 @@ class AgentHook:
         self.followups: set = set()
         self.armed_at = 0.0
         self.posed: str | None = None  # the agent's held body pose ("lie_down", "sit_down", "euler"), None = standing
+        self.drain_until = 0.0  # monotonic: new agent tasks are refused until then (a hub restart is coming)
 
     # state -----------------------------------------------------------------------------------------------
     def summary(self) -> dict:
@@ -83,6 +90,21 @@ class AgentHook:
 
     def working(self) -> bool:
         return bool(self.cid and self.status and self.status.get("status") == "working")
+
+    def draining(self) -> bool:
+        return time.monotonic() < self.drain_until
+
+    def drain(self, seconds: float = DRAIN_S) -> dict:
+        """A restart is coming (deploy): refuse new agent tasks for `seconds` (0 = stop refusing) and say, in the same
+        event-loop step, whether a task is live. A deploy script once saw the agent idle, then killed the hub
+        60 ms after the user's next task arrived ("the agent disconnected"). Check + refuse in one step closes that gap:
+        restart only when this returns busy false."""
+        self.drain_until = time.monotonic() + max(0.0, min(float(seconds), 600.0)) if seconds > 0 else 0.0
+        busy = bool(self.armed or self.working() or self.turn is not None and not self.turn.done())
+        ctl = self.hub.safety.controller
+        log.info("agent drain %.0f s (busy %s, controller %s)", seconds, busy, self.hub._name(ctl) if ctl else None)
+        return {"draining": self.draining(), "busy": busy, "controller": self.hub._name(ctl) if ctl else None,
+                "drain_s": round(max(0.0, self.drain_until - time.monotonic()), 1)}
 
     # messages -------------------------------------------------------------------------------------------
     def on_hello(self, cid: str, role: str) -> None:
@@ -143,6 +165,9 @@ class AgentHook:
                 if m.get("kind") in ("done", "failed", "cancelled") and m.get("id") == self.task_id:
                     self._disarm(m.get("kind"), cid, keep_followups=m.get("kind") != "cancelled")
                 hub._broadcast(m)
+                rep = getattr(hub, "reports", None)
+                if rep is not None:
+                    rep.on_agent_event(m)
             elif t == "agent_status":
                 self.status = {k: m.get(k) for k in ("status", "model", "effort", "task", "step", "calls", "viewpoints",
                                                      "id", "reason", "chat", "queued")}
@@ -180,6 +205,8 @@ class AgentHook:
                 hub._push(cid, {"t": "clearance_result", "req": m.get("req"), **self.clearance()})
             return True  # everything else from the agent is dropped
         role = s.role_of(cid)
+        if role == "watch" and t not in WATCH_ALLOWED:
+            return True  # dropped
         if t in ("agent_chats", "agent_chat_get"):
             self._chats_reply(cid, t, m)
             return True
@@ -187,22 +214,30 @@ class AgentHook:
             from go2agent.chats import safe_id
             chat = safe_id(m.get("chat")) or safe_id(f"task-{m.get('id')}")
             text = str(m.get("text") or "").strip()[:2000]
-            if role != "pilot":
+            if role not in ("pilot", "watch"):
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "pair this phone as pilot first" if s.code_required else "pilots only"})
+            elif role == "watch" and self.armed:
+                # a camera never queues into or interrupts a running task (a person's or another camera's)
+                hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
+                                "text": "busy with another task"})
             elif not self.cid:
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "agent is off (start the hub with --agent on)"})
             elif not text:
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "empty task"})
+            elif self.draining() and not (self.armed and chat == self.task_chat):
+                log.info("agent_task %s refused: hub restarting", m.get("id"))
+                hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
+                                "text": "the hub is restarting for an update: send it again in a minute"})
             elif self.armed and chat == self.task_chat:
                 # same chat while working: a follow-up message, delivered to Claude at the next tool boundary (the
                 # agent echoes it as agent_event kind "user", queued true)
                 log.info("agent follow-up %s from %s: %s", m.get("id"), hub._name(cid), text[:120])
                 self.followups.add(m.get("id"))
                 hub._push(self.cid, {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat,
-                                     "from": hub._name(cid), "followup": True})
+                                     "from": hub._name(cid), "role": role, "followup": True})
             elif self.armed:
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "busy with another task in another chat: cancel it first"})
@@ -210,10 +245,15 @@ class AgentHook:
                 log.info("agent_task %s from %s: %s", m.get("id"), hub._name(cid), text[:120])
                 self.armed, self.task_id, self.armed_at = True, m.get("id"), time.monotonic()
                 self.task_chat = chat
+                self.task_src = cid
                 hub._push(self.cid, {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat,
-                                     "from": hub._name(cid)})
+                                     "from": hub._name(cid), "role": role})  # role "watch" = a camera asked
             return True
         if t == "agent_cancel":
+            if role == "watch" and not (self.armed and self.task_src == cid):
+                hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "ts": time.time(),
+                                "text": "a camera can only cancel its own task"})
+                return True
             self._stop_turn("cancel")
             self._disarm("cancel", cid)
             if self.cid:
@@ -442,6 +482,8 @@ class AgentHook:
             if not math.isfinite(pitch):
                 return res(False, "bad pitch")
             params = {"roll": 0.0, "pitch": max(-AGENT_TILT_MAX, min(AGENT_TILT_MAX, pitch)), "yaw": 0.0}
+        if name == "stand" and self.posed == "sit_down":
+            name = "rise_sit"  # Sit 1009 is left with RiseSit 1010, not StandUp (Unitree sport API)
         why = self._refuse() or self.turn_check(cid)
         if why or not s.grant_agent(cid, f"pose {name}"):
             return res(False, why or "no control")
@@ -451,10 +493,10 @@ class AgentHook:
         if not ok:
             s.release_agent(f"pose {name} refused")
             return res(False, getattr(last, "reason", None) or "refused")
-        if name == "stand" or (name == "euler" and abs(params["pitch"]) < 1e-3):
+        if name in ("stand", "rise_sit") or (name == "euler" and abs(params["pitch"]) < 1e-3):
             self.posed = None
 
-            async def later():  # let StandUp finish before StopMove / ApiControl off
+            async def later():  # let StandUp / RiseSit finish before StopMove / ApiControl off
                 await asyncio.sleep(3.0)
                 if s.controller == cid and self.posed is None and (self.turn is None or self.turn.done()):
                     s.release_agent(f"pose {name} done")

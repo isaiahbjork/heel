@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Go2 cockpit</title>
-  <link rel="stylesheet" href="/web/tokens.css">
-  <link rel="stylesheet" href="/web/app.css">
-  <script type="importmap">{ "imports": { "three": "/web/vendor/three-0.186.0/three.module.js" } }</script>
+  <link rel="stylesheet" href="/web/tokens.css?v=2">
+  <link rel="stylesheet" href="/web/app.css?v=2">
+  <script type="importmap">{ "imports": { "three": "/web/vendor/three-0.186.0/three.module.js", "/web/lidar.js": "/web/lidar.js?v=2", "/web/go2model.js": "/web/go2model.js?v=2" } }</script>
   <script>
     // Theme before first paint: saved choice, else the system's.
     try { const t = localStorage.getItem("go2cockpit.theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
   </script>
-  <script type="module" src="/web/app.js"></script>
+  <script type="module" src="/web/app.js?v=2"></script>
 </head>
 <body>
   <header class="top">
@@ -56,11 +56,29 @@
   </div>
 
   <main class="grid">
+    <div class="video-col">
     <section class="card video-card" aria-label="Live video">
       <img id="video" alt="Live front camera of the Go2">
+      <div class="cam-boxes" id="camBoxes" aria-hidden="true"></div>
       <div class="empty" id="videoEmpty">Waiting for video</div>
+      <div class="seg sm cam-seg" id="camSeg" role="radiogroup" aria-label="Camera" hidden></div>
       <span class="scrim-chip" id="videoChip">Front camera · live</span>
     </section>
+    <section class="card rules-card" id="rulesCard" aria-label="Watch rules" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Watch rules</h2>
+          <span class="caption secondary" id="rulesInfo">Standing orders for the fixed cameras</span>
+        </div>
+      </div>
+      <ul class="rules" id="rulesList"></ul>
+      <form class="rule-add" id="ruleForm">
+        <input id="ruleText" maxlength="500" autocomplete="off" aria-label="New rule"
+               placeholder="e.g. Nobody in the side yard today. If someone is, send the dog to photograph them.">
+        <button class="btn sm primary" id="ruleAddBtn" type="submit">Add</button>
+      </form>
+    </section>
+    </div>
 
     <section class="card lidar-card" aria-label="LiDAR point cloud">
       <div class="card-head">
@@ -69,9 +87,22 @@
           <span class="caption secondary num" id="lidarInfo">No points yet</span>
         </div>
         <div class="row">
+          <div class="menu" id="mapMenu" hidden>
+            <button class="btn ghost sm" id="mapMenuBtn" type="button" aria-haspopup="menu" aria-expanded="false">
+              <span id="mapMenuLabel">This session</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="menu-list" id="mapMenuList" role="menu" hidden></div>
+          </div>
           <button class="btn ghost sm" id="followBtn" type="button" aria-pressed="true">Following</button>
           <button class="btn ghost sm" id="resetBtn" type="button">Reset view</button>
         </div>
+      </div>
+      <div class="map-bar">
+        <div class="seg sm" role="radiogroup" aria-label="Points shown" id="layerSeg">
+          <button type="button" role="radio" data-layer="live" aria-checked="false">Live only</button>
+          <button type="button" role="radio" data-layer="map" aria-checked="true">Full map</button>
+        </div>
+        <span class="caption secondary num" id="mapInfo"></span>
       </div>
       <div class="nav" id="nav" aria-live="polite">
         <div class="nav-status" id="navStatus" data-tone="">

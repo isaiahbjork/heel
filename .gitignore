@@ -9,6 +9,7 @@ __pycache__/
 go2hub/captures/
 go2hub/maps/
 go2hub/memory/
+go2hub/reports/
 go2dimos/out/
 go2scan/docs/
 

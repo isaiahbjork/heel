@@ -255,11 +255,8 @@ struct DimosLine: View {
                         Text(title(word)).font(TypeScale.label).foregroundStyle(Tok.textPrimary)
                         if let d = detail {
                             Text(d).font(TypeScale.caption).foregroundStyle(Tok.textSecondary).lineLimit(2)
-                        } else if hub.dimosOn && (hub.dimosDryRun || reason != nil || hub.dimosMode == "drive") {
-                            HStack(spacing: DS.Space.s2) {
-                                if hub.dimosDryRun { DryRunTag() } else if hub.dimosMode == "drive" { DriveTag() }
-                                if let reason { Text(reason).font(TypeScale.caption).foregroundStyle(Tok.textSecondary) }
-                            }
+                        } else if hub.dimosOn, let reason {  // no Dry run / Drives the dog tag: the Plan only / Drive switch says it
+                            Text(reason).font(TypeScale.caption).foregroundStyle(Tok.textSecondary)
                         }
                     }
                     .lineLimit(1)
@@ -447,7 +444,6 @@ struct DimosChip: View {
             HStack(spacing: DS.Space.s2) {
                 Circle().fill(DimosLine.tone(word).fg).frame(width: 7, height: 7).accessibilityHidden(true)
                 Text(DriveView.dimosText(word)).font(TypeScale.label).foregroundStyle(Tok.textPrimary).lineLimit(1).fixedSize()
-                if hub.dimosDryRun { DryRunTag() }
                 Button { hub.cancelGoal() } label: {
                     Text("Cancel").font(TypeScale.label).foregroundStyle(Tok.criticalFg)
                         .padding(.horizontal, DS.Space.s3)

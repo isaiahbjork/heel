@@ -4,8 +4,8 @@ rates, a voxel map that rotates slowly, and test-card JPEG video.
   .venv-cam/bin/python -m go2hub.fakecap go2hub/captures/fake.cap --seconds 20
 
 Field names follow unitree_sdk2 SportModeState / PoseStamped / LowState.
-Rates: sportmodestate 20 Hz, robot_pose 19 Hz, voxels 7.7 Hz, lowstate 1 Hz
-(day-1 log 2026-12-10). Video here is 15 fps.
+Rates: sportmodestate 20 Hz, robot_pose 19 Hz, voxels 7.7 Hz, lowstate 1 Hz (day-1 log 2026-12-10). Video here is 15 fps.
+Here lowstate runs at 10 Hz and carries motor_state[].q (a trot, simlink.sim_joints) so the cockpit legs animate.
 """
 import argparse
 import io
@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import capfile
+from .simlink import sim_joints
 
 RES = 0.05
 NX, NY, NZ = 128, 128, 24  # bit grid, x in bits; 0x10 bytes per row, 0x800 per slice
@@ -52,7 +53,7 @@ def frame(i: int, w=640, h=360) -> bytes:
 def write(path, seconds=10.0, video=True, t0=1_000_000.0):
     w = capfile.Writer(path)
     events = []
-    for rate, kind in ((20, "sport"), (19, "pose"), (1, "low"), (7.7, "lidar"), (15 if video else 0, "video")):
+    for rate, kind in ((20, "sport"), (19, "pose"), (10, "low"), (7.7, "lidar"), (15 if video else 0, "video")):
         if rate:
             n = int(seconds * rate)
             events += [(k / rate, kind, k) for k in range(n)]
@@ -69,7 +70,9 @@ def write(path, seconds=10.0, video=True, t0=1_000_000.0):
                 "position": {"x": x, "y": y, "z": 0.3},
                 "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2), "w": math.cos(yaw / 2)}}})
         elif kind == "low":
-            w.topic(ts, "rt/lf/lowstate", {"bms_state": {"soc": 80}})
+            # fake dog walks the whole time: speed 0.3 m/s trot at 2 Hz
+            w.topic(ts, "rt/lf/lowstate", {"bms_state": {"soc": 80},
+                                           "motor_state": [{"q": q} for q in sim_joints(t * 2 * math.pi * 2.0, 0.3)]})
         elif kind == "lidar":
             w.lidar(ts, *voxels(t))
         elif kind == "video":

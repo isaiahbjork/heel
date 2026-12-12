@@ -2,7 +2,8 @@
 
 A kinematic Go2: integrates sport Move {x: vx, y: vy, z: wz} (body frame) at 50 Hz with an acceleration limit,
 StopMove / Damp zero it, a Move older than 0.5 s stops it (the dog's own command timeout, approximate).
-Emits the topics the hub reads (sportmodestate 20 Hz, robot_pose 20 Hz, lowstate 1 Hz) and a LiDAR frame at
+Emits the topics the hub reads (sportmodestate 20 Hz, robot_pose 20 Hz, lowstate 10 Hz with motor_state[].q from
+`sim_joints`: stand pose, a trot-like swing while moving) and a LiDAR frame at
 7.7 Hz (prepacked GO2LIDR1 points in odom: floor + box faces in a 6.4 m square window, 5 cm, like the dog's voxel map), odom = sim world.
 Camera: 5 Hz pinhole render of the world (go2hub/simcam.py); a box may carry "color": [r, g, b].
 
@@ -27,6 +28,22 @@ from . import lidar, simcam
 
 BODY_L, BODY_W = 0.70, 0.31  # footprint, same as the brake
 BODY_H = 0.31
+# Stand pose matched to BODY_H with the Go2 rig (thigh = calf = 0.213 m, foot r 0.022):
+# 2 * 0.213 * cos(t) + 0.022 = 0.31 -> t = 0.83 rad, calf = -2t. Not the dog's real stand angles.
+SIM_THIGH, SIM_CALF = 0.83, -1.66
+
+
+def sim_joints(phase: float, speed: float) -> list:
+    """12 joint angles (rad), Unitree motor order FR, FL, RR, RL x (hip, thigh, calf). speed 0 = still stand;
+    above ~0.05 m/s (or rad/s) a trot: diagonal pairs FR+RL / FL+RR half a cycle apart, thigh swings
+    +-0.25 rad, the calf folds 0.4 rad in swing. phase in radians (caller advances it ~2 Hz while moving)."""
+    a = min(1.0, max(0.0, (speed - 0.05) / 0.25))
+    q = []
+    for off in (0.0, math.pi, math.pi, 0.0):  # FR, FL, RR, RL
+        ph = phase + off
+        q += [0.0, round(SIM_THIGH + a * 0.25 * math.sin(ph), 4),
+              round(SIM_CALF - a * 0.4 * max(0.0, math.cos(ph)), 4)]
+    return q
 ACC = 1.5  # m/s^2 and rad/s^2
 CMD_TIMEOUT_S = 0.5
 
@@ -204,7 +221,7 @@ class SimLink:
         self.t0 = time.monotonic()
         self.sink.on_link(True)
         self._jpg = _jpeg()
-        dt, k = 0.02, 0
+        dt, k, phase = 0.02, 0, 0.0
         last = time.monotonic()
         while self.connected:
             await asyncio.sleep(dt)
@@ -224,6 +241,10 @@ class SimLink:
                 except Exception:  # never let the test camera stop the sim
                     pass
                 self.sink.on_video(time.time(), self._jpg)
-            if k % 50 == 0:
-                self.sink.on_topic(time.time(), "rt/lf/lowstate", {"bms_state": {"soc": self.soc}})
+            spd = max(math.hypot(self.vel[0], self.vel[1]), abs(self.vel[2]) * 0.3)
+            phase += 2 * math.pi * 2.0 * dt * (1.0 if spd > 0.05 else 0.0)
+            if k % 5 == 0:  # 10 Hz lowstate: battery + joint angles
+                self.sink.on_topic(time.time(), "rt/lf/lowstate", {
+                    "bms_state": {"soc": self.soc},
+                    "motor_state": [{"q": q} for q in sim_joints(phase, spd)]})
         self.sink.on_link(False)

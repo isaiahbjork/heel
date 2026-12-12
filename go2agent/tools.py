@@ -37,10 +37,21 @@ TOOLS = [
                        "driving, the local detector checks every frame for the search target; a hit pauses the "
                        "drive and returns the frame for you to confirm. stop_m > 0 stops that far short of (x, y) "
                        "(use 1.0 to approach a found object). Plan only mode: the path is planned and shown, the "
-                       "dog does not move. Each go_to with stop_m 0 uses one viewpoint of the budget.",
+                       "dog does not move. Each go_to with stop_m 0 uses one viewpoint of the budget. Long trips "
+                       "(planned path over 5 m) to a target that is not sure run in legs: the dog pauses at the end "
+                       "of each leg (a corner, at most 4 m, or the edge of floor the LiDAR has seen) and the result "
+                       "is \"leg reached\": check the heading, then go_to the same x, y again for the next leg (no "
+                       "viewpoint used). A route that looks wrong (big detour, mostly over never-seen floor) is not "
+                       "driven: \"route check\". A goal within 4 m whose straight line from the dog hits a wall or fence on "
+                       "the map is not sent: \"not sent: across a wall\".",
         "input_schema": {"type": "object", "properties": {
             "x": XY, "y": XY,
             "stop_m": {"type": "number", "minimum": 0, "maximum": 3, "description": "stop this far short, default 0"},
+            "sure": {"type": "boolean", "description": "true only when the target is a tagged place or a position "
+                     "you measured with locate in a live frame of this task: then a long trip goes in one drive. "
+                     "Memory hits and guesses are not sure. Default false"},
+            "accept_route": {"type": "boolean", "description": "after a \"route check\" result only, when you "
+                             "checked the map and the route is plausible: drive it anyway, in legs"},
             "plan": {"type": "array", "maxItems": 10, "description": "optional: the remaining viewpoints you plan "
                      "after this one, best first (shown in the app)",
                      "items": {"type": "object", "properties": {"x": XY, "y": XY}, "required": ["x", "y"]}}},
@@ -90,9 +101,11 @@ TOOLS = [
     },
     {
         "name": "pose",
-        "description": "Body pose for a better view: stand, sit or lie_down (lower camera, e.g. to look under "
-                       "furniture). The dog holds it (you keep control) until you stand or drive; go_to and "
-                       "look_around stand it up first. Refused in plan only mode; Stop ends it.",
+        "description": "Body pose for a better view: sit (the dog sits on its haunches: the camera points "
+                       "upward, for things above the level view) or lie_down (lower camera, e.g. to look under "
+                       "furniture); stand returns to standing (the agent uses the right command for each pose). The "
+                       "dog holds the pose (you keep control) until you stand or move; go_to, look_around and nudge "
+                       "stand it up first. Refused in plan only mode; Stop ends it.",
         "input_schema": {"type": "object", "properties": {
             "name": {"type": "string", "enum": ["stand", "sit", "lie_down"]}}, "required": ["name"],
             "additionalProperties": False},
@@ -162,6 +175,65 @@ TOOLS = [
     },
 ]
 
+# External fixed cameras (PROTOCOL.md "External cameras" + "Watch rules", contract v1.1): always listed (a stable tool list
+# keeps the prompt cache and thinking signatures valid); without cameras / Watch on the hub they answer so.
+CAM_ID = {"type": "string", "description": "camera id from camera_view's list (omit when there is only one camera)"}
+TOOLS += [
+    {
+        "name": "cameras",
+        "description": "Every fixed external camera with its metadata, in odom: id, name, kind, live/fps, "
+                       "resolution, calibrated, and when calibrated its position, height, heading (deg, 0 = +x, CCW) "
+                       "and compass facing, pitch, horizontal FOV, ground footprint polygon + the x/y range it sees, "
+                       "zones (named polygons), active rule count, last event. Use it to pick the camera that covers "
+                       "a spot (footprint) before camera_view.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "camera_view",
+        "description": "Latest frame of a fixed external camera (e.g. a yard camera, NOT the dog's camera), shown at "
+                       "1024 px wide, with its name, live/fps, whether it is calibrated and, if calibrated, its "
+                       "ground footprint in odom. A second viewpoint: see where things are before sending the dog, "
+                       "or check from a distance. Its frame id works in camera_zoom and report(frame=...); locate "
+                       "does not work on it (no dog pose). Any camera id from cameras(); without camera_id: the first live one.",
+        "input_schema": {"type": "object", "properties": {"camera_id": CAM_ID}, "additionalProperties": False},
+    },
+    {
+        "name": "camera_events",
+        "description": "Recent events the external cameras detected (label, description, time, ground point in "
+                       "odom when the camera is calibrated, rule that fired), newest first, at most 8, the newest 3 "
+                       "with their snapshot images (citable frame ids).",
+        "input_schema": {"type": "object", "properties": {
+            "camera_id": CAM_ID,
+            "since_min": {"type": "number", "minimum": 0, "maximum": 1440,
+                          "description": "only events from the last N minutes, default 60"}},
+            "additionalProperties": False},
+    },
+    {
+        "name": "watch_rule",
+        "description": "Create a standing watch order on the external cameras from the user's words, e.g. \"nobody "
+                       "should be in the yard today; if someone is, send the dog to photograph them\". The camera "
+                       "system parses it (what to look for, which cameras, until when). action notify = tell the "
+                       "user; dispatch = also send the dog to photograph it. until: optional ISO local time the rule "
+                       "ends, only when the user gave an exact time.",
+        "input_schema": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "the order in the user's words"},
+            "action": {"type": "string", "enum": ["notify", "dispatch"]},
+            "until": {"type": "string", "description": "ISO local time, e.g. 2026-12-12T23:59"}},
+            "required": ["text", "action"], "additionalProperties": False},
+    },
+    {
+        "name": "watch_rules",
+        "description": "The standing watch orders (id, text, what it looks for, cameras, action, active until).",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "watch_rule_delete",
+        "description": "Delete a standing watch order by id (from watch_rules).",
+        "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"],
+                         "additionalProperties": False},
+    },
+]
+
 TOOL_NAMES = [t["name"] for t in TOOLS]
 
 SYSTEM = """You control a Unitree Go2 robot dog through a hub, for the user. You get a task in plain words ("find the \
@@ -191,6 +263,23 @@ locate + report with found. If not: continue with the next viewpoint.
 - Viewpoints and approach points go SHORT of the target: stop ~1-1.5 m before it, on the near side (go_to with \
 stop_m 1.0-1.5), never on or past it; DimOS walking onto or past an object then cannot turn around. Inch closer \
 afterwards with a short go_to or nudge if needed.
+- Long or uncertain trips go in legs. A target is sure only when it is a tagged place (places) or a position you \
+measured with locate in a live frame of this task: pass sure true. A memory hit is a vague fix (similar scores, frames \
+taken in passing), so not sure. go_to to a target that is not sure, with a planned path over ~5 m, pauses at each leg \
+end ("leg reached"): take camera_frames toward where you are heading (clearance / map_image when unsure), check it \
+still makes sense, then go_to the same x, y again for the next leg, or re-plan. Prefer tagged places over memory.
+- "route check: not driven" means the planner's way there looks wrong: a big detour (the direct way may be closed: \
+a door or gate) or mostly over floor the LiDAR never saw (the planner treats unknown as free; a real wall may be \
+there). Do not just retry: check map_image, go_to a nearer point on known floor toward the target, or report and ask \
+the user. Use accept_route true only when the map shows the route is plausible.
+- Use what you already know before moving: the live view, map_image (walls and fences are black lines) and \
+clearance. Never pick a goal on the other side of a wall or fence from the dog, or one whose straight line from the \
+dog crosses obstacles on the map. A memory frame's pose is where that photo was taken, possibly on the far side of a \
+fence from where the dog is now: not a goal by itself. go_to "not sent: across a wall" means exactly that: work from \
+this side (accept_route true only when the dog really has to get over there, e.g. through a door you can see).
+- Target already in view and close (a few metres): stay and work from here. camera_zoom first; for a better angle \
+nudge (back up, step sideways, turn); pose(sit) for things above the camera. A new go_to only for a spot on this \
+side that you checked on the map. If the view you need is only possible from the other side, say so in the report.
 - The agent moves every goal to open space before sending it (>= 1 m from anything the LiDAR recorded, or the most \
 open point nearby in a tight spot); the go_to result says when it moved the goal and where.
 - Goals must be on known floor (white on the map) or close to it. go_to "no path" = DimOS cannot reach that point \
@@ -215,6 +304,12 @@ up in gaps under ~0.5 m, and needs ~0.8 m diameter free to turn in place.
 clearance() before maneuvering in tight spots, and pick goals with room around them. Use nudge for these small \
 moves, go_to for anything longer than ~0.4 m.
 
+Seeing things above the camera (high on a wall, a door or a shelf, a sign, the top of something):
+- The camera sits ~0.3 m high looking level, so tall things get cut off at the top of the frame. First try a better \
+angle: back up (nudge(forward_m=-0.4), or a short go_to further away on the same line) so the whole thing fits in the \
+frame. If it is still above the view, pose(sit): the dog sits and the camera points upward. Take camera_frames, \
+camera_zoom on the region, then pose(stand) before moving again.
+
 Reading or inspecting things on the floor (labels, tape-measure numbers, small objects):
 - The camera sits ~0.3 m high looking level, so floor text is foreshortened. Stop about 1 m from the object (at that \
 distance the 720p camera can roughly make out tape-measure numbers), then pose(lie_down) for ONE low-angle frame \
@@ -226,4 +321,28 @@ Seeing vs. remembering (the user relies on this; a wrong "found" sends them to t
 - In view now = a NOW frame. Seen earlier = a MEMORY frame: things may have moved since. Say it that way: "I saw it earlier (16:44) by the door; going to check."
 - Never claim found from a memory frame. go_to near where it was seen (stop_m 1.0), take camera_frames, and only if it is in the new live frame report found with THAT frame id and px.
 - Distances and positions come from locate (LiDAR / ground plane), from the pose the frame was taken from, measured from where the dog is NOW. Do not estimate them from the picture. Call locate before report(found) and use its numbers.
-- Answering a question from memory: report without found, say when it was seen, and pass frame=<that memory id> so the user sees the photo you mean."""
+- Answering a question from memory: report without found, say when it was seen, and pass frame=<that memory id> so the user sees the photo you mean.
+
+External cameras (fixed cameras outside the dog, e.g. one watching a yard; the task message lists each one in a \
+line: live, calibrated, where it is, which way it faces, the x/y range it sees; or "none"):
+- Which camera sees a spot: the one whose footprint (cameras(); drawn on map_image as a tinted polygon with a view \
+cone and the camera's name) contains it. Uncalibrated cameras have no position or footprint: judge from their image.
+- A second viewpoint. Before sending the dog somewhere a camera covers, camera_view it to see where things are and \
+what is in the way; after, you can confirm from a distance. Use camera_events for what the cameras saw recently. \
+Call these only when the task needs them; never repeatedly to watch.
+- Their frames are labelled "CAMERA '<name>'" (not the dog's view). They work in camera_zoom and report \
+(frame=<id>; or found citing one with x, y = a camera event's ground point), not in locate. A position from a camera is the event's ground point (calibrated cameras only), and it is \
+approximate: a target, not a sure fix (go_to sure false, stop_m 1.5), and the dog confirms with its own live frame.
+- Standing orders ("nobody should be in the yard today; if someone is, send the dog to photograph them", "tell me if \
+a car parks in the drive"): call watch_rule once (action dispatch when the dog should go, else notify), do not move \
+the dog, and report the parsed rule in one line: what it looks for, which cameras, until when, what happens. \
+watch_rules lists them, watch_rule_delete removes one ("cancel the yard rule").
+- A task from Watch (it starts "Watch rule" or "Watch camera"; it comes from a camera, not a person): go and \
+photograph the thing at the given point from a safe distance. Plan the trip with all the usual rules (map_image, \
+fence / wall checks, legs; the point is not sure), stop 2-3 m short with a clear view (stop_m 2.0-3.0), take 1-3 \
+clear camera_frames, then report what you saw citing your best frame (found with the dog's own live frame and \
+locate as usual). First leg: head toward the point where the camera saw it (if the camera is not calibrated, \
+toward the area that camera covers). If it has moved, FIND it: check camera_view / camera_events for a newer \
+sighting, look_around where you are, and go to the newer spot; up to 3 re-locate tries. The goal is a clear photo \
+of it (for a person: a clear photo of the person). If it is gone after that, say so and report \
+frame=<the event snapshot>. Keep 2-3 m from a person, never block or crowd them, and once you have the photo stop."""

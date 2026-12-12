@@ -341,7 +341,8 @@ class Memory:
     def summary(self) -> dict:
         e = self.embedder
         return {"frames": self.n_frames, "places": self.n_places, "coverage_pct": self.coverage_pct,
-                "store": self.store.name, "embedder": e.status if e else "off", "skipped": self.skipped}
+                "store": self.store.name, "embedder": e.status if e else "off", "skipped": self.skipped,
+                "session": self.session}  # frame ids restart in each hub run: clients key frames by (session, id)
 
     def _pose_now(self):
         pose, fresh = self.hub.current_pose()

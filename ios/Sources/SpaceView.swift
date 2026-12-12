@@ -567,6 +567,7 @@ struct SpaceScene: UIViewRepresentable {
         let pinNode = SCNNode()
         let gridNode = SCNNode()
         let cameraNode = SCNNode()
+        let dog = Go2Dog()
         let agentLayer = AgentMapLayer()
         weak var view: SCNView?
         weak var hub: HubClient?
@@ -592,23 +593,14 @@ struct SpaceScene: UIViewRepresentable {
             pinNode.addChildNode(Self.marker(color: UIColor(DS.ColorToken.textOnScrim), solid: false))
             pinNode.isHidden = true
 
-            // The dog: body box, nose cone along +x, a 1 m ring at the feet for scale.
-            let body = SCNBox(width: 0.7, height: 0.2, length: 0.31, chamferRadius: 0.05)
-            body.firstMaterial?.diffuse.contents = UIColor(DS.ColorToken.textOnScrim)
-            body.firstMaterial?.lightingModel = .constant
-            let cone = SCNCone(topRadius: 0, bottomRadius: 0.12, height: 0.3)
-            cone.firstMaterial?.diffuse.contents = UIColor(DS.ColorToken.criticalFg)
-            cone.firstMaterial?.lightingModel = .constant
-            let coneNode = SCNNode(geometry: cone)
-            coneNode.eulerAngles.z = -.pi / 2
-            coneNode.position = SCNVector3(0.5, 0, 0)
+            // The dog: the jointed Go2 model (Go2Model.swift), a 1 m ring at the feet for scale.
+            Go2Model.addLights(to: scene)
             let ring = SCNTorus(ringRadius: 0.5, pipeRadius: 0.012)
             ring.firstMaterial?.diffuse.contents = UIColor(DS.ColorToken.textOnScrim).withAlphaComponent(0.7)
             ring.firstMaterial?.lightingModel = .constant
             let ringNode = SCNNode(geometry: ring)
             ringNode.name = "feet"
-            robotNode.addChildNode(SCNNode(geometry: body))
-            robotNode.addChildNode(coneNode)
+            robotNode.addChildNode(dog.node)
             robotNode.addChildNode(ringNode)
 
             let cam = SCNCamera()
@@ -666,6 +658,7 @@ struct SpaceScene: UIViewRepresentable {
             let p = hub.state.pose
             robotNode.position = SCNVector3(Float(p.x), Float(p.z), Float(-p.y))
             robotNode.eulerAngles.y = Float(p.yaw)
+            dog.update(joints: hub.state.joints, age: hub.state.jointsAge, bodyHeight: hub.state.bodyHeight, roll: hub.state.roll, pitch: hub.state.pitch)
             let groundOdom = hub.groundZ(hub.lidar)
             robotNode.childNode(withName: "feet", recursively: false)?.position = SCNVector3(0, Float(groundOdom - p.z + 0.01), 0)
             groundM = cloud.groundZ ?? (groundOdom + (T?.z ?? 0))

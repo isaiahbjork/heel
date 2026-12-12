@@ -8,3 +8,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root so `im
 # test turns it on (tests/test_memory.py)
 os.environ.setdefault("GO2HUB_MEMORY", str(Path(__file__).with_name(".pytest_cache") / "go2mem"))
 os.environ.setdefault("GO2HUB_EMBED", "off")
+
+# Plan only / Drive memory: never the real ~/.go2hub_dimos_mode from tests
+os.environ.setdefault("GO2HUB_MODE_FILE", str(Path(__file__).with_name(".pytest_cache") / "dimos_mode"))

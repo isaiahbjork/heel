@@ -1,7 +1,7 @@
 // Go2 cockpit: same WS contract as the phone app (docs/PROTOCOL.md).
 // Everything shown comes from the hub's state, so the phone and the Mac agree on
 // controller and e-stop. Viewer by default; "Take control" re-sends hello as pilot.
-import { LidarView, parseFrame } from "/web/lidar.js";
+import { LidarView, parseFrame, MAP_MAX } from "/web/lidar.js";
 
 const $ = (id) => document.getElementById(id);
 const SEND_HZ = 15;
@@ -44,7 +44,11 @@ function connect() {
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) return onLidar(ev.data);
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-    if (m.t === "state") { S.state = m; lidar.setPose(m.pose); lidar.setGroundZ(groundZ(m)); onFallEdge(); render(); }
+    if (m.t === "state") {
+      S.state = m; lidar.setPose(m.pose); lidar.setAttitude(m.rpy); lidar.setJoints(m.joints, m.body_height);
+      lidar.setGroundZ(groundZ(m)); lidar.setMapAlign(m.map ? m.map.T_M_odom : null); onFallEdge(); onCameras(m.cameras); render();
+    }
+    else if (m.t === "camera_event") onCameraEvent(m);
     else if (m.t === "dimos") onDimos(m);
     else if (m.t === "hello_ack") onAck(m);
     else if (m.t === "pong") {
@@ -237,8 +241,7 @@ function goalBlocker() {
   const ctrl = S.state ? S.state.controller : null;
   if (!S.wsUp) return "Not connected to the hub.";
   if (dimosStatus() === "offline") return "DimOS is not running.";
-  if (ctrl && ctrl !== NAME) return "Take control to send a goal.";
-  return "";
+  return ""; // another controller (e.g. the phone) is fine: the click takes control, then sends the goal
 }
 
 function sendGoal(g) {
@@ -253,9 +256,18 @@ function onGroundClick(p) {
   const why = goalBlocker();
   if (why) return flashHint(why);
   const g = { x: p.x, y: p.y, shown: true };
-  const ctrl = S.state ? S.state.controller : null;
-  if (ctrl === NAME || S.role === "pilot") { sendGoal(g); S.pendingGoal = g; }
-  else {
+  const c0 = S.state ? S.state.controller : null;
+  const ctrl = c0 === "DimOS" ? null : c0; // a pilot may re-goal DimOS without taking control (hub rule R2)
+  if (ctrl === NAME || (!ctrl && S.role === "pilot")) { sendGoal(g); S.pendingGoal = g; }
+  else if (ctrl && S.role === "pilot") {
+    // someone else (the phone) holds control: take it, then send (the hub accepts goals from the controller)
+    send({ t: "take_control" }); sendGoal(g); S.pendingGoal = g;
+    flashHint(`Took control from ${ctrl}.`);
+  } else if (ctrl && S.role !== "pilot") {
+    S.pendingGoal = g; S.codeFor = "control";
+    if (S.health && S.health.code_required && !storedCode()) return openCode("");
+    S.wantPilot = true; S.wantControl = true; sendHello(); // onAck: take_control, then the pending goal
+  } else {
     // nobody holds control: send as a pilot (not taking control, so DimOS can take it)
     if (S.health && S.health.code_required && !storedCode()) { S.pendingGoal = g; S.codeFor = "goal"; return openCode(""); }
     S.pendingGoal = g; S.wantPilot = true; sendHello();
@@ -392,7 +404,7 @@ function onLidar(buf) {
   S.lidarTimes.push(now);
   while (S.lidarTimes.length && now - S.lidarTimes[0] > 3000) S.lidarTimes.shift();
   const hz = S.lidarTimes.length > 1 ? (S.lidarTimes.length - 1) / ((now - S.lidarTimes[0]) / 1000) : 0;
-  $("lidarInfo").textContent = `${f.count.toLocaleString()} points · ${hz.toFixed(1)} Hz`;
+  if (!MAP.saved) $("lidarInfo").textContent = `${f.count.toLocaleString()} points · ${hz.toFixed(1)} Hz`;
 }
 $("followBtn").onclick = () => {
   const on = $("followBtn").getAttribute("aria-pressed") !== "true";
@@ -400,11 +412,293 @@ $("followBtn").onclick = () => {
   $("followBtn").textContent = on ? "Following" : "Follow";
   lidar.setFollow(on);
 };
-$("resetBtn").onclick = () => lidar.resetView();
+$("resetBtn").onclick = () => (MAP.saved ? lidar.fitMap() : lidar.resetView());
+
+// ---------------------------------------------------------------- accumulated map (GET /map/cloud)
+// Same refresh rule as the phone's Map 3D view (SpaceView.swift): refetch when the hub's map name / version /
+// localized changes (at most every 2 s) and every 10 s for the growing live layer. The hub caches answers 3 s.
+// Saved maps (GET /maps) preview read-only via /map/cloud?saved=<name>; nothing is loaded on the hub.
+const LAYER_KEY = "go2cockpit.lidarLayer";
+const MAP = { layer: "map", saved: "", key: "", at: 0, busy: false, info: null, listAt: -Infinity, names: [] };
+try { if (localStorage.getItem(LAYER_KEY) === "live") MAP.layer = "live"; } catch (e) {}
+
+function syncLayerSeg() {
+  document.querySelectorAll("#layerSeg button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.layer === MAP.layer)));
+  $("layerSeg").hidden = !!MAP.saved;
+  lidar.setMapWanted(MAP.layer === "map");
+  renderMapInfo();
+}
+document.querySelectorAll("#layerSeg button").forEach((b) => {
+  b.onclick = () => {
+    MAP.layer = b.dataset.layer;
+    try { localStorage.setItem(LAYER_KEY, MAP.layer); } catch (e) {}
+    syncLayerSeg();
+    mapPoll(true);
+  };
+});
+// Map picker: a small menu in the LiDAR header (This session / saved maps), not a native select
+const mapLabel = (n) => (n ? n.trim() : "This session");
+function closeMapMenu() { $("mapMenuList").hidden = true; $("mapMenuBtn").setAttribute("aria-expanded", "false"); }
+function renderMapMenu() {
+  const list = $("mapMenuList");
+  list.replaceChildren(...["", ...MAP.names].map((n) => {
+    const it = document.createElement("button");
+    it.type = "button"; it.setAttribute("role", "menuitemradio");
+    it.setAttribute("aria-checked", String(n === MAP.saved));
+    it.textContent = n ? `${mapLabel(n)} · saved` : "This session";
+    it.onclick = () => { closeMapMenu(); if (n !== MAP.saved) pickMap(n); };
+    return it;
+  }));
+  $("mapMenuLabel").textContent = mapLabel(MAP.saved);
+}
+$("mapMenuBtn").onclick = (e) => {
+  e.stopPropagation();
+  const open = $("mapMenuList").hidden;
+  if (open) renderMapMenu();
+  $("mapMenuList").hidden = !open; $("mapMenuBtn").setAttribute("aria-expanded", String(open));
+};
+document.addEventListener("click", (e) => { if (!$("mapMenu").contains(e.target)) closeMapMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMapMenu(); });
+function pickMap(name) {
+  MAP.saved = name;
+  renderMapMenu();
+  MAP.key = ""; MAP.info = null;
+  lidar.clearMap();
+  lidar.setPreview(!!MAP.saved);
+  $("followBtn").hidden = !!MAP.saved;
+  syncLayerSeg();
+  mapPoll(true);
+};
+
+function renderMapInfo() {
+  const el = $("mapInfo"), j = MAP.info;
+  if (MAP.saved) {
+    $("lidarInfo").textContent = "Saved map · live view paused";
+    el.textContent = j ? `${j.count.toLocaleString()} points · preview only, not loaded on the hub` : "Loading";
+    return;
+  }
+  if (MAP.layer !== "map") { el.textContent = "Current frame only"; return; }
+  if (!j) { el.textContent = S.wsUp ? "Loading map" : ""; return; }
+  if (!j.localized) { el.textContent = "Map not placed yet. Relocalize from the phone."; return; }
+  const shown = j.count.toLocaleString(), total = (j.total || j.count).toLocaleString();
+  el.textContent = j.count < (j.total || 0) ? `${shown} of ${total} map points` : `${shown} map points`;
+}
+
+async function mapPoll(force) {
+  if (MAP.busy || !S.wsUp || (document.hidden && !force)) return;
+  const now = performance.now();
+  if (now - MAP.listAt > 30000) { MAP.listAt = now; refreshMapList(); }
+  if (!MAP.saved && MAP.layer !== "map") return;
+  const m = S.state && S.state.map;
+  const key = MAP.saved ? `saved:${MAP.saved}` : `${m ? m.name : "-"}/${m ? m.version : -1}/${m ? m.localized : false}`;
+  const age = now - MAP.at;
+  const due = MAP.saved ? key !== MAP.key : (key !== MAP.key && age > 2000) || age > 10000;
+  if (!due && !force) return;
+  MAP.busy = true; MAP.key = key; MAP.at = now;
+  const want = MAP.saved;
+  try {
+    const q = `/map/cloud?max=${MAP_MAX}` + (want ? `&saved=${encodeURIComponent(want)}` : "");
+    const r = await fetch(q, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    if (want !== MAP.saved) return; // switched while loading
+    MAP.info = j;
+    lidar.setMapCloud(j);
+    if (want) lidar.fitMap();
+  } catch (e) {
+    MAP.key = ""; // retry on the next due tick
+    console.warn("map cloud", e);
+  } finally {
+    MAP.busy = false;
+    renderMapInfo();
+  }
+}
+
+async function refreshMapList() {
+  try {
+    const r = await fetch("/maps", { cache: "no-store" });
+    if (!r.ok) return;
+    const names = ((await r.json()).maps || []).map((m) => m.name).filter((n) => typeof n === "string");
+    if (names.join("\n") === MAP.names.join("\n")) return;
+    MAP.names = names;
+    if (MAP.saved && !names.includes(MAP.saved)) pickMap("");
+    renderMapMenu();
+    $("mapMenu").hidden = !names.length;
+  } catch (e) { /* hub without /maps: keep the map menu hidden */ }
+}
+setInterval(() => mapPoll(false), 500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) mapPoll(false); });
+syncLayerSeg();
 
 // ---------------------------------------------------------------- video
 const img = $("video");
-function startVideo() { img.src = `/video.mjpeg?t=${Date.now()}`; }
+// external cameras: CAM.sel = null (the dog's camera) or a camera id from state.cameras
+const CAM = { list: [], sel: null, events: [], key: "go2.cockpit.camera" };
+try { CAM.sel = localStorage.getItem(CAM.key) || null; } catch (e) {}
+{ const q = new URLSearchParams(location.search).get("cam"); if (q !== null) CAM.sel = q || null; } // ?cam=<id> links
+const CAM_BOX_MS = 8000, CAM_PINS = 8;
+function camById(id) { return CAM.list.find((c) => c.id === id) || null; }
+function startVideo() {
+  img.src = CAM.sel && camById(CAM.sel) ? `/cameras/${encodeURIComponent(CAM.sel)}/video.mjpeg?max_w=1280&fps=10&t=${Date.now()}`
+    : `/video.mjpeg?t=${Date.now()}`;
+  img.alt = CAM.sel ? `Live view of ${camById(CAM.sel)?.name || "camera"}` : "Live front camera of the Go2";
+  drawCamBoxes();
+}
+function selectCam(id) {
+  CAM.sel = id;
+  try { id ? localStorage.setItem(CAM.key, id) : localStorage.removeItem(CAM.key); } catch (e) {}
+  syncCamSeg(); startVideo(); render();
+}
+function syncCamSeg() {
+  const seg = $("camSeg");
+  seg.hidden = CAM.list.length === 0;
+  const want = [["", "Dog"], ...CAM.list.map((c) => [c.id, c.name])];
+  if (seg.dataset.ids !== want.map((w) => w[0] + "\u0001" + w[1]).join("|")) {
+    seg.dataset.ids = want.map((w) => w[0] + "\u0001" + w[1]).join("|");
+    seg.replaceChildren(...want.map(([id, name]) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.setAttribute("role", "radio"); b.dataset.cam = id; b.textContent = name;
+      b.onclick = () => selectCam(id || null);
+      return b;
+    }));
+  }
+  seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String((b.dataset.cam || null) === CAM.sel)));
+}
+function onCameras(list) {
+  const next = Array.isArray(list) ? list : [];
+  const had = !!(CAM.sel && camById(CAM.sel));
+  CAM.list = next;
+  const has = !!(CAM.sel && camById(CAM.sel));
+  if (had !== has) startVideo(); // the selected camera went away (dog view) or came (back)
+  syncCamSeg();
+}
+// M -> odom with the hub's map transform (pins are drawn in odom, like the path)
+function mToOdom(g) {
+  const T = S.state && S.state.map ? S.state.map.T_M_odom : null;
+  if (!g || g.frame !== "M" || !T) return g ? { x: g.x, y: g.y } : null;
+  const c = Math.cos(T.yaw), s = Math.sin(T.yaw), dx = g.x - T.x, dy = g.y - T.y;
+  return { x: c * dx + s * dy, y: -s * dx + c * dy };
+}
+function onCameraEvent(m) {
+  m.rx = performance.now();
+  CAM.events = [m, ...CAM.events.filter((e) => e.id !== m.id)].slice(0, 50);
+  syncCamPins(); drawCamBoxes();
+}
+function syncCamPins() {
+  const pins = [];
+  for (const e of CAM.events) {
+    const p = e.ground && Number.isFinite(e.ground.x) && Number.isFinite(e.ground.y) ? mToOdom(e.ground) : null;
+    if (p) pins.push({ x: p.x, y: p.y, label: e.description || e.label || "event" });
+    if (pins.length >= CAM_PINS) break;
+  }
+  lidar.setCameraPins(pins);
+}
+function drawCamBoxes() {
+  const host = $("camBoxes");
+  const now = performance.now();
+  const evs = CAM.sel ? CAM.events.filter((e) => e.camera === CAM.sel && now - e.rx < CAM_BOX_MS && Array.isArray(e.box)) : [];
+  if (!evs.length || !img.naturalWidth) { host.replaceChildren(); return; }
+  // where the image sits inside the card (object-fit: contain)
+  const W = host.clientWidth, H = host.clientHeight, iw = img.naturalWidth, ih = img.naturalHeight;
+  const k = Math.min(W / iw, H / ih), ox = (W - iw * k) / 2, oy = (H - ih * k) / 2;
+  host.replaceChildren(...evs.slice(0, 1).map((e) => { // the newest only: older boxes point at where it was
+    const [x, y, w, h] = e.box, d = document.createElement("div");
+    d.className = "cam-box";
+    Object.assign(d.style, { left: `${ox + x * iw * k}px`, top: `${oy + y * ih * k}px`, width: `${w * iw * k}px`, height: `${h * ih * k}px` });
+    const l = document.createElement("span");
+    l.textContent = e.description || e.label || "";
+    d.append(l);
+    return d;
+  }));
+}
+setInterval(() => { drawCamBoxes(); syncCamPins(); }, 1000);
+
+// Watch rules (contract v1.1): GET/POST/DELETE /watch/rules on the hub (pairing code header when the hub has one)
+const RULES = { list: null, busy: false, err: null };
+function watchHeaders(json) {
+  const h = json ? { "Content-Type": "application/json" } : {};
+  const c = storedCode(); if (c) h["X-Pair-Code"] = c;
+  return h;
+}
+function untilText(r) {
+  if (!r.active_until) return "until deleted";
+  const d = new Date(r.active_until);
+  if (isNaN(d)) return "";
+  const today = new Date().toDateString() === d.toDateString();
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.getHours() === 0 && d.getMinutes() === 0 ? "until midnight" : today ? `until ${t}` : `until ${d.toLocaleDateString()} ${t}`;
+}
+function renderRules() {
+  const card = $("rulesCard");
+  card.hidden = RULES.list === null;  // no Watch behind this hub: nothing shown
+  if (RULES.list === null) return;
+  const ul = $("rulesList");
+  if (!RULES.list.length) {
+    const li = document.createElement("li"); li.className = "empty-row";
+    li.textContent = "No rules. Add one in plain words; the camera checks it all day, Claude only looks when something matches.";
+    ul.replaceChildren(li);
+  } else {
+    ul.replaceChildren(...RULES.list.map((r) => {
+      const li = document.createElement("li"); li.dataset.active = String(!!r.active);
+      const main = document.createElement("div"); main.className = "rule-main";
+      const tx = document.createElement("span"); tx.className = "rule-text"; tx.textContent = r.text; tx.title = r.summary || r.text;
+      const off = r.enabled === false;
+      const meta = document.createElement("span"); meta.className = "caption secondary";
+      const state = off ? "Off" : r.active ? "● Watching now" : "Not active (outside its time)";
+      const last = r.last_fired ? `last fired ${new Date((typeof r.last_fired === "number" ? r.last_fired * 1000 : Date.parse(r.last_fired))).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+      meta.textContent = [state, r.action === "dispatch" ? "sends the dog" : "notifies", (r.labels || []).join(", "),
+        r.active ? untilText(r) : "", r.fires ? `fired ${r.fires}×` : "", last].filter(Boolean).join(" · ");
+      if (r.active && !off) meta.style.color = "var(--success-fg)";
+      main.append(tx, meta);
+      const tog = document.createElement("button"); tog.type = "button"; tog.className = "btn sm"; tog.textContent = off ? "Turn on" : "Turn off";
+      tog.setAttribute("aria-pressed", String(!off));
+      tog.onclick = () => toggleRule(r.id, off);
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn ghost sm"; del.textContent = "Delete";
+      del.setAttribute("aria-label", `Delete rule: ${r.text}`);
+      del.onclick = () => deleteRule(r.id);
+      li.append(main, tog, del);
+      return li;
+    }));
+  }
+  const n = RULES.list.filter((r) => r.active).length;
+  $("rulesInfo").textContent = RULES.err ? RULES.err : n ? `${n} active` : "Standing orders for the fixed cameras";
+  $("ruleAddBtn").disabled = RULES.busy;
+}
+async function pollRules() {
+  if (!CAM.list.length) { RULES.list = null; return renderRules(); }
+  try {
+    const r = await fetch("/watch/rules", { headers: watchHeaders(false), cache: "no-store" });
+    if (r.status === 404) RULES.list = null;
+    else if (r.status === 403) { RULES.list = RULES.list || []; RULES.err = "Pair as pilot to see and change rules"; }
+    else if (r.ok) { RULES.list = (await r.json()).rules || []; RULES.err = null; }
+  } catch (e) { /* keep the last list */ }
+  renderRules();
+}
+async function toggleRule(id, on) {
+  await fetch("/watch/rules", { method: "POST", headers: watchHeaders(true), body: JSON.stringify({ id, enabled: on }) }).catch(() => {});
+  pollRules();
+}
+async function deleteRule(id) {
+  await fetch(`/watch/rules/${encodeURIComponent(id)}`, { method: "DELETE", headers: watchHeaders(false) }).catch(() => {});
+  pollRules();
+}
+$("ruleForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const text = $("ruleText").value.trim();
+  if (!text || RULES.busy) return;
+  RULES.busy = true; RULES.err = "Adding (Claude reads the rule once)…"; renderRules();
+  try {
+    const r = await fetch("/watch/rules", { method: "POST", headers: watchHeaders(true), body: JSON.stringify({ text, created_by: "cockpit" }) });
+    const j = await r.json().catch(() => ({}));
+    RULES.err = r.ok ? null : (j.error || `Not added (${r.status})`);
+    if (r.ok) $("ruleText").value = "";
+  } catch (e) { RULES.err = "Not added: hub not reachable"; }
+  RULES.busy = false;
+  pollRules();
+});
+setInterval(pollRules, 5000);
+setTimeout(pollRules, 800);
+new ResizeObserver(() => drawCamBoxes()).observe($("camBoxes"));
 img.onerror = () => { $("videoEmpty").hidden = false; setTimeout(startVideo, 1500); };
 setInterval(() => { $("videoEmpty").hidden = img.naturalWidth > 0; }, 500);
 startVideo();
@@ -468,7 +762,9 @@ function render() {
   stat("stMode", st && st.mode != null ? `${st.mode}` : "Unknown");
   const vfps = h ? h.fps_video : st && st.dog_link ? st.dog_link.video_fps : null;
   stat("stVideo", vfps != null ? `${Number(vfps).toFixed(1)} fps` : "Unknown", vfps != null && vfps < 5 ? "warning" : "");
-  $("videoChip").textContent = vfps != null ? `Front camera · live · ${Number(vfps).toFixed(0)} fps` : "Front camera · live";
+  const cam = CAM.sel ? camById(CAM.sel) : null;
+  $("videoChip").textContent = cam ? `${cam.name} · ${cam.live ? "live" : "no signal"}${cam.live && cam.fps ? ` · ${Number(cam.fps).toFixed(0)} fps` : ""}`
+    : vfps != null ? `Front camera · live · ${Number(vfps).toFixed(0)} fps` : "Front camera · live";
 
   // obstacle avoidance (hub lane, additive): state.avoid true/false/null, /health move_via
   const avoid = st ? st.avoid : null;

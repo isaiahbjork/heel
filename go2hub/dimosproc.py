@@ -287,7 +287,7 @@ class DimosProc:
                 *cmd, cwd=str(self.cwd), env=env, stdin=asyncio.subprocess.DEVNULL, stdout=lf,
                 stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         self.pid_path.write_text(f"{self.proc.pid}\n")
-        log.info("dimos started (%s), pid %d, log %s", self.mode, self.proc.pid, self.log_path)
+        log.info("%s started (%s), pid %d, log %s", self.LABEL, self.mode, self.proc.pid, self.log_path)
 
     def _clear_pid(self, pid: int) -> None:
         """Remove the PID file only if it still names `pid` (a mode switch may already have written the next)."""

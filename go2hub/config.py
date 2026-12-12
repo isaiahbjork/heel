@@ -64,3 +64,11 @@ class Caps:
     vx: float = field(default_factory=lambda: _f("GO2HUB_CAP_VX", 0.5))
     vy: float = field(default_factory=lambda: _f("GO2HUB_CAP_VY", 0.3))
     wz: float = field(default_factory=lambda: _f("GO2HUB_CAP_WZ", 1.0))
+
+
+def mode_file():
+    """Where the Plan only / Drive choice is remembered across restarts. Tests point GO2HUB_MODE_FILE elsewhere
+    (12-12: a test hub overwrote the real file with "dry" and the next restart came up in Plan only)."""
+    import os
+    from pathlib import Path
+    return Path(os.environ.get("GO2HUB_MODE_FILE") or Path.home() / ".go2hub_dimos_mode")

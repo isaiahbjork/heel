@@ -25,6 +25,13 @@ fakes a fall S seconds after start (and again S seconds after each recovery): St
 state.fall, planner goal cancelled "fall"; every move and action except `recovery` refused until the controller
 sends recovery (refused while an e-stop is latched). --stance-warning TEXT sets state.stance.warning.
 
+External cameras (contract "External cameras (contract v1)"): one fake fixed camera "Side yard (mock)",
+id side-yard-mock, synthetic yard frames (sky, grass, fence, a rolling ball and a sliding crate; no people) at
+10 fps: GET /cameras, /cameras/{id}/video.mjpeg?max_w=&fps=, /cameras/{id}/snapshot.jpg,
+/cameras/{id}/events/{event_id}.jpg, state.cameras, and a {"t":"camera_event"} on the WS every --cam-event-every
+s (box around the ball, ground point in M). --cam-flap S turns the camera not live for S s every 2S s (frames
+stop, live:false after 5 s like the hub). --no-ext-cam removes it (state.cameras []).
+
 Bonjour: advertises _go2hub._tcp with macOS `dns-sd -R` (killed on exit).
 """
 from __future__ import annotations
@@ -85,6 +92,7 @@ class Hub:
         self.fall: dict | None = None
         self.fall_after: float | None = None
         self.fall_armed_at = time.time()
+        self.cams: dict[str, "FakeCam"] = {}  # external cameras (contract v1)
         self.stance = {"roll_deg": 1.2, "pitch_deg": -0.8, "body_height": 0.0, "mode": "lying", "warning": None}
 
     # ---------- synthetic world ----------
@@ -125,6 +133,9 @@ class Hub:
             "vel": {"vx": self.vel[0], "vy": self.vel[1], "wz": self.vel[2]},
             "mode": self.mode,
             "body_height": self.body_height,
+            # 12 joint angles, rad, LowState order FR/FL/RR/RL x hip/thigh/calf (contract: state.joints)
+            "joints": self.joints(),
+            "joints_age": 0.05,
             "battery_pct": round(self.battery),
             "link": True,
             "dog_link": {
@@ -142,6 +153,7 @@ class Hub:
             "fall": self.fall,
             "stance": self.stance,
             "dimos": {"running": True, "status": self.d_status, "dry_run": True, "guard": False} if self.dimos_on else None,
+            "cameras": [c.info() for c in self.cams.values()],
             "ts": time.time(),
         }
 
@@ -195,6 +207,20 @@ class Hub:
         log.info("FALL (fake): StopMove + Damp, fallen latched %s", self.fall)
         self.mode, self.body_height = "damp", 0.0
         self._cancel_goal("fall")
+
+    def joints(self) -> list[float]:
+        """Fake leg angles: stand / lie by body height, a trot while moving (diagonal pairs FR+RL, FL+RR)."""
+        if self.body_height < 0.15:
+            return [0.0, 1.36, -2.65] * 4
+        vx, vy, wz = self.vel
+        speed = min(1.0, abs(vx) + abs(vy) + 0.3 * abs(wz))
+        ph = time.time() * 2 * math.pi * 2.0  # 2 Hz stride
+        out = []
+        for leg, sign in (("FR", 1), ("FL", -1), ("RR", -1), ("RL", 1)):
+            s = math.sin(ph) * sign
+            lift = max(0.0, s)
+            out += [0.0, round(0.67 + 0.35 * speed * s, 3), round(-1.3 - 0.5 * speed * lift, 3)]
+        return out
 
     def step(self, dt: float):
         self.fall_tick()
@@ -322,6 +348,97 @@ class Hub:
         log.info("controller -> %s", self.controller)
 
 
+class FakeCam:
+    """Fixed external camera per contract v1. Frames only while `up`; `live` = a frame in the last 5 s."""
+
+    def __init__(self, flap: float | None, event_every: float):
+        self.id, self.name, self.kind = "side-yard-mock", "Side yard (mock)", "usb"
+        self.w, self.h, self.fps = 1280, 720, 10.0
+        self.flap = flap
+        self.event_every = event_every
+        self.t0 = time.time()
+        self.jpg: bytes | None = None
+        self.last_frame = 0.0
+        self.n = 0
+        self.ball = (0.5, 0.7, 0.05)  # normalized cx, cy, r
+        self.last_event: dict | None = None
+        self.event_jpgs: dict[str, bytes] = {}
+        self.event_n = 0
+        self.cond = asyncio.Condition()
+
+    @property
+    def up(self) -> bool:
+        if not self.flap:
+            return True
+        return int((time.time() - self.t0) / self.flap) % 2 == 0
+
+    @property
+    def live(self) -> bool:
+        return time.time() - self.last_frame < 5.0
+
+    def info(self) -> dict:
+        d = {"id": self.id, "name": self.name, "kind": self.kind, "live": self.live, "fps": self.fps,
+             "w": self.w, "h": self.h, "calibrated": False}
+        if self.last_event:
+            d["last_event"] = self.last_event
+        return d
+
+    def render(self) -> bytes:
+        w, h, t = self.w, self.h, time.time()
+        img = Image.new("RGB", (w, h), (150, 185, 215))
+        d = ImageDraw.Draw(img)
+        horizon = int(h * 0.45)
+        for i in range(horizon):  # sky gradient
+            k = i / horizon
+            d.line([(0, i), (w, i)], fill=(int(120 + 60 * k), int(160 + 40 * k), int(210 + 20 * k)))
+        d.rectangle([0, horizon, w, h], fill=(78, 120, 60))
+        for x in range(0, w, 64):  # fence
+            d.rectangle([x, horizon - 90, x + 14, horizon + 10], fill=(150, 120, 90))
+        d.rectangle([0, horizon - 70, w, horizon - 58], fill=(140, 110, 80))
+        d.rectangle([0, horizon - 30, w, horizon - 18], fill=(140, 110, 80))
+        # sliding crate
+        cx = int((0.5 + 0.4 * math.sin(t / 6)) * w)
+        d.rectangle([cx - 70, int(h * 0.62), cx + 70, int(h * 0.62) + 90], fill=(170, 130, 70), outline=(90, 60, 30), width=4)
+        # rolling ball
+        bx = 0.5 + 0.42 * math.cos(t / 3.1)
+        by = 0.78 + 0.08 * math.sin(t / 1.3)
+        r = 0.045
+        self.ball = (bx, by, r)
+        d.ellipse([(bx - r) * w, by * h - r * w, (bx + r) * w, by * h + r * w], fill=(220, 60, 50))
+        d.text((24, h - 56), f"side yard (mock)  frame {self.n}  {time.strftime('%H:%M:%S')}",
+               fill=(245, 245, 245), font_size=32)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=70)
+        return buf.getvalue()
+
+    def make_event(self) -> dict:
+        self.event_n += 1
+        eid = f"ev{self.event_n}"
+        bx, by, r = self.ball
+        rh = r * self.w / self.h
+        box = [round(bx - r, 4), round(by - rh, 4), round(2 * r, 4), round(2 * rh, 4)]
+        if self.jpg:
+            self.event_jpgs[eid] = self.jpg
+            while len(self.event_jpgs) > 20:
+                self.event_jpgs.pop(next(iter(self.event_jpgs)))
+        ev = {"t": "camera_event", "camera": self.id, "id": eid, "ts": time.time(), "label": "ball",
+              "description": "A red ball rolling across the side yard (mock)", "box": box,
+              "ground": {"x": round(4.0 + 3.0 * (bx - 0.5), 2), "y": round(-2.0 - 2.0 * (by - 0.78), 2), "frame": "M"},
+              "snapshot": f"/cameras/{self.id}/events/{eid}.jpg"}
+        self.last_event = {k: v for k, v in ev.items() if k != "t"}
+        return ev
+
+
+def scaled_jpeg(jpg: bytes, max_w: int) -> bytes:
+    img = Image.open(io.BytesIO(jpg))
+    if img.width <= max_w:
+        return jpg
+    img = img.resize((max_w, max(1, round(img.height * max_w / img.width))))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=70)
+    return buf.getvalue()
+
+
 def test_card(w: int, h: int, n: int, hub: Hub) -> bytes:
     img = Image.new("RGB", (w, h), (40, 44, 52))
     d = ImageDraw.Draw(img)
@@ -349,6 +466,9 @@ async def main_async(args):
     if args.require_code:
         hub.code = args.code
         log.info("pairing on: code %s", hub.code)
+    if not args.no_ext_cam:
+        cam = FakeCam(args.cam_flap, args.cam_event_every)
+        hub.cams[cam.id] = cam
     latest = {"jpg": test_card(1280, 720, 0, hub)}
     frame_event = asyncio.Condition()
 
@@ -363,6 +483,75 @@ async def main_async(args):
             async with frame_event:
                 frame_event.notify_all()
             await asyncio.sleep(1 / hub.fps)
+
+    async def cam_loop(cam: FakeCam):
+        next_event = time.time() + 3
+        while True:
+            await asyncio.sleep(1 / cam.fps)
+            if not cam.up:
+                continue
+            cam.n += 1
+            cam.jpg = await asyncio.to_thread(cam.render)
+            cam.last_frame = time.time()
+            async with cam.cond:
+                cam.cond.notify_all()
+            if cam.event_every > 0 and time.time() >= next_event:
+                next_event = time.time() + cam.event_every
+                ev = json.dumps(cam.make_event())
+                for c in list(hub.clients.values()):
+                    if not c["ws"].closed:
+                        try:
+                            await c["ws"].send_str(ev)
+                        except Exception:
+                            pass
+
+    def cam_or_404(req) -> FakeCam:
+        cam = hub.cams.get(req.match_info["cam"])
+        if cam is None:
+            raise web.HTTPNotFound(text="no such camera")
+        return cam
+
+    async def cameras(_req):
+        return web.json_response({"cameras": [c.info() for c in hub.cams.values()]})
+
+    async def cam_snapshot(req):
+        cam = cam_or_404(req)
+        if cam.jpg is None:
+            raise web.HTTPServiceUnavailable(text="no frame yet")
+        return web.Response(body=cam.jpg, content_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
+    async def cam_event_jpg(req):
+        cam = cam_or_404(req)
+        jpg = cam.event_jpgs.get(req.match_info["event"])
+        if jpg is None:
+            raise web.HTTPNotFound(text="no such event")
+        return web.Response(body=jpg, content_type="image/jpeg")
+
+    async def cam_mjpeg(req):
+        cam = cam_or_404(req)
+        try:
+            max_w = max(64, min(int(req.query.get("max_w", 1280)), cam.w))
+            fps_cap = max(0.5, min(float(req.query.get("fps", 10)), 30.0))
+        except ValueError:
+            raise web.HTTPBadRequest(text="max_w / fps must be numbers")
+        resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=go2frame",
+                                           "Cache-Control": "no-cache"})
+        await resp.prepare(req)
+        log.info("camera %s client %s max_w=%d fps=%.1f", cam.id, req.remote, max_w, fps_cap)
+        last = 0.0
+        try:
+            while True:
+                async with cam.cond:
+                    await cam.cond.wait()
+                if time.time() - last < 1 / fps_cap - 0.005:
+                    continue
+                last = time.time()
+                jpg = await asyncio.to_thread(scaled_jpeg, cam.jpg, max_w)
+                await resp.write(b"--go2frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                 + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+        except (ConnectionResetError, asyncio.CancelledError):
+            log.info("camera %s client gone %s", cam.id, req.remote)
+        return resp
 
     async def sim_loop():
         last = time.time()
@@ -451,6 +640,10 @@ async def main_async(args):
     app.router.add_get("/snapshot.jpg", snapshot)
     app.router.add_get("/video.mjpeg", mjpeg)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/cameras", cameras)
+    app.router.add_get("/cameras/{cam}/video.mjpeg", cam_mjpeg)
+    app.router.add_get("/cameras/{cam}/snapshot.jpg", cam_snapshot)
+    app.router.add_get("/cameras/{cam}/events/{event}.jpg", cam_event_jpg)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, args.host, args.port).start()
@@ -463,7 +656,7 @@ async def main_async(args):
         CHILDREN.append(dnssd)
         log.info("bonjour %s._go2hub._tcp (dns-sd pid %d)", args.name, dnssd.pid)
     try:
-        await asyncio.gather(video_loop(), sim_loop(), broadcast_loop())
+        await asyncio.gather(video_loop(), sim_loop(), broadcast_loop(), *(cam_loop(c) for c in hub.cams.values()))
     finally:
         if dnssd:
             dnssd.terminate()
@@ -485,6 +678,11 @@ def main():
     ap.add_argument("--fall-after", type=float, default=None, metavar="S",
                     help="fake a fall S s after start and S s after each recovery")
     ap.add_argument("--stance-warning", default=None, metavar="TEXT", help="state.stance.warning at link-up")
+    ap.add_argument("--no-ext-cam", action="store_true", help="no fake external camera (state.cameras [])")
+    ap.add_argument("--cam-flap", type=float, default=None, metavar="S",
+                    help="external camera stops sending frames for S s every 2S s (goes live:false)")
+    ap.add_argument("--cam-event-every", type=float, default=20.0, metavar="S",
+                    help="camera_event every S s while the camera is up (0 = never)")
     ap.add_argument("--log", default=os.path.join(HERE, "mock_hub.log"))
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",

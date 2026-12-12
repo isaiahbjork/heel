@@ -206,10 +206,18 @@ class SiteMap:
         lay = np.concatenate([np.full(len(p), v, np.uint8) for p, v in parts]) if len(k) else np.zeros(0, np.uint8)
         pts = pts_of(k)
         res = RES
-        while len(pts) > max_points:
-            res *= 1.5
-            q = np.floor(pts / res).astype(np.int64)
-            _, first = np.unique(q, axis=0, return_index=True)  # first = live before past before base
+        if len(pts) > max_points:
+            # Coarser grid: start near the size that fits (points ~ surfaces, so count ~ 1/res^2), then step
+            # 1.2x. Cells packed into one int64 key (1D unique, ~10x faster than unique(axis=0)).
+            res = RES * max(1.2, (len(pts) / max_points) ** 0.5 * 0.9)
+            lo = np.floor(pts.min(axis=0) / RES).astype(np.int64)
+            while True:
+                q = np.floor(pts / res).astype(np.int64) - np.floor(lo * RES / res).astype(np.int64)
+                key = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
+                _, first = np.unique(key, return_index=True)  # first = live before past before base
+                if len(first) <= max_points:
+                    break
+                res *= 1.2
             first.sort()
             pts, lay = pts[first], lay[first]
         return pts.astype(np.float32), lay, res

@@ -189,6 +189,53 @@ def test_map_cloud_layers_and_thinning(cap, tmp_path):
     asyncio.run(go())
 
 
+def test_map_cloud_cache_saved_preview_and_web_no_cache(cap, tmp_path, monkeypatch):
+    """Cockpit map (go2cockpitmap): answers cached per map version, ?saved= previews a map from disk without loading
+    it, bad names refused, /web assets revalidated every load."""
+    import go2hub.sitemap as sm
+    monkeypatch.setattr(sm, "MAPS_DIR", tmp_path / "maps")
+    rng = np.random.default_rng(2)
+    saved = SiteMap()
+    saved.add_base(rng.uniform([-3, -3, 0], [3, 3, 1], (5000, 3)))
+    saved.save("Yard", None)
+
+    async def go():
+        hub, srv, task = await _hub(cap, tmp_path)
+        calls = []
+        orig = SiteMap.cloud
+        monkeypatch.setattr(SiteMap, "cloud", lambda self, n=80000: calls.append(n) or orig(self, n))
+        async with aiohttp.ClientSession() as http:
+            async with http.get(srv.make_url("/map/cloud?max=5000")) as r:
+                a = await r.read()
+            async with http.get(srv.make_url("/map/cloud?max=5000")) as r:
+                b = await r.read()
+            assert a == b and len(calls) == 1  # second answer from the cache
+            with hub.map_lock:
+                hub.map.add_base(rng.uniform([-5, -5, 0], [5, 5, 1], (2000, 3)))  # version bump -> rebuilt
+            async with http.get(srv.make_url("/map/cloud?max=5000")) as r:
+                await r.read()
+            assert len(calls) == 2
+            name_before = hub.map.name
+            async with http.get(srv.make_url("/map/cloud?saved=Yard&max=200000")) as r:
+                j = await r.json()
+            assert j["saved_preview"] is True and j["name"] == "Yard" and j["T_M_odom"] is None
+            assert j["count"] == j["layers"]["base"] > 1000 and j["ground_z"] is None
+            assert hub.map.name == name_before  # nothing loaded on the hub
+            async with http.get(srv.make_url("/map/cloud?saved=..%2Fx")) as r:
+                assert r.status == 400
+            async with http.get(srv.make_url("/map/cloud?saved=Nope")) as r:
+                assert r.status == 404
+            async with http.get(srv.make_url("/web/lidar.js")) as r:
+                assert r.status == 200 and r.headers.get("Cache-Control") == "no-cache"
+            async with http.get(srv.make_url("/")) as r:
+                assert r.headers.get("Cache-Control") == "no-store"
+        task.cancel()
+        await hub.dimos_proc.close()
+        await hub.stop_loops()
+        await srv.close()
+    asyncio.run(go())
+
+
 def test_blocked_while_another_dimos_runs(tmp_path):
     async def go():
         seen = [[(4242, "python -m go2dimos.run --hub http://127.0.0.1:8766")]]

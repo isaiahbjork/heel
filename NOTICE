@@ -19,6 +19,13 @@ three.js 0.186.0
   Copyright 2010-2026 three.js authors. MIT License (go2hub/web/vendor/three-0.186.0/LICENSE).
   Unmodified copies of three.module.js, three.core.js and OrbitControls.js in go2hub/web/vendor/three-0.186.0/.
 
+Unitree Go2 model (MuJoCo Menagerie unitree_go2)
+  https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2
+  Copyright (c) 2016-2022 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics"). BSD 3-Clause License
+  (go2hub/web/models/go2/LICENSE-go2-model.txt, ios/Resources/Go2Model/LICENSE-go2-model.txt).
+  Decimated copies of the visual meshes, built by go2hub/web/models/build_go2.py, in go2hub/web/models/go2/
+  (go2.glb, per-body OBJ, go2.mtl, rig.json) and ios/Resources/Go2Model/.
+
 AprilTag tag36h11 pattern
   https://github.com/AprilRobotics/apriltag-imgs
   Copyright AprilRobotics. BSD 2-Clause License.

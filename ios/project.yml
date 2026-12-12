@@ -8,6 +8,10 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
+      # Go2 3D model (copied from go2hub/web/models/go2: per-body OBJ + go2.mtl + rig.json), folder ref
+      - path: Resources/Go2Model
+        type: folder
+        buildPhase: resources
     info:
       path: Info.plist
       properties:

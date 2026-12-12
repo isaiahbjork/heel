@@ -66,8 +66,10 @@ def coverage_cells(cov: dict | None):
 
 
 def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=(), hits=(), viewpoints=(),
-           planned=(), path=(), target=None, ground_z: float | None = None, title: str = "") -> tuple[bytes, dict]:
-    """PNG bytes + meta {x0, y0, x1, y1, px_per_m} of the drawn extent."""
+           planned=(), path=(), target=None, ground_z: float | None = None, title: str = "",
+           cameras=()) -> tuple[bytes, dict]:
+    """PNG bytes + meta {x0, y0, x1, y1, px_per_m} of the drawn extent. cameras: extcams.placed() dicts (odom):
+    each with a pos gets an icon + view cone, each with a footprint its ground polygon, labelled."""
     from PIL import Image, ImageDraw
 
     pts = cloud_to_odom(cloud)
@@ -84,6 +86,9 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
         xs.append(pose["x"]), ys.append(pose["y"])
     for seq in (places, hits, viewpoints, planned):
         for p in seq:
+            xs.append(float(p["x"])), ys.append(float(p["y"]))
+    for c in cameras:
+        for p in ([c["pos"]] if c.get("pos") else []) + list(c.get("footprint") or []):
             xs.append(float(p["x"])), ys.append(float(p["y"]))
     if target:
         xs.append(target["x"]), ys.append(target["y"])
@@ -179,6 +184,37 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
     # path
     if path and len(path) >= 2:
         d.line([P(float(a), float(b)) for a, b in path], fill=(30, 110, 255), width=3)
+    # fixed external cameras: footprint (tinted), view cone, icon, name
+    if cameras:
+        ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for c in cameras:
+            if c.get("footprint"):
+                od.polygon([P(p["x"], p["y"]) for p in c["footprint"]], fill=(0, 170, 200, 45))
+        im.paste(Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB"))
+        d = ImageDraw.Draw(im)
+        for c in cameras:
+            if c.get("footprint"):
+                fp = [P(p["x"], p["y"]) for p in c["footprint"]]
+                d.line(fp + [fp[0]], fill=(0, 130, 160), width=2)
+            pos = c.get("pos")
+            if not pos:
+                X, Y = P(sum(p["x"] for p in c["footprint"]) / len(c["footprint"]),
+                         sum(p["y"] for p in c["footprint"]) / len(c["footprint"]))
+                d.text((X, Y), str(c.get("name") or c.get("id"))[:24], fill=(0, 100, 130), font=f, anchor="mm",
+                       stroke_width=2, stroke_fill=(255, 255, 255))
+                continue
+            X, Y = P(pos["x"], pos["y"])
+            if c.get("heading_deg") is not None:
+                a = math.radians(c["heading_deg"])
+                half = math.radians((c.get("hfov_deg") or 70) / 2)
+                reach = max([math.hypot(p["x"] - pos["x"], p["y"] - pos["y"]) for p in c.get("footprint") or []] or [5.0])
+                r = min(reach, 25.0) * ppm
+                for e in (a - half, a + half):
+                    d.line([(X, Y), (X + r * math.cos(e), Y - r * math.sin(e))], fill=(0, 130, 160), width=1)
+            d.rectangle([X - 6, Y - 5, X + 6, Y + 5], fill=(0, 130, 160), outline=(255, 255, 255))
+            d.text((X + 9, Y - 9), str(c.get("name") or c.get("id"))[:24], fill=(0, 100, 130), font=f, anchor="lm",
+                   stroke_width=2, stroke_fill=(255, 255, 255))
     # places
     for p in places:
         X, Y = P(float(p["x"]), float(p["y"]))
@@ -221,7 +257,7 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
     ly = MARGIN + H + 22
     items = [((255, 255, 255), "floor seen by LiDAR"), ((150, 150, 150), "unknown"), ((20, 20, 20), "obstacle"),
              ((200, 238, 200), "camera has seen"), ((245, 140, 20), "viewpoint"), ((30, 90, 220), "place"),
-             ((230, 30, 30), "dog")]
+             ((230, 30, 30), "dog")] + ([((0, 130, 160), "fixed camera + view")] if cameras else [])
     lx = MARGIN
     for col, name in items:
         d.rectangle([lx, ly, lx + 12, ly + 12], fill=col, outline=(80, 80, 80))

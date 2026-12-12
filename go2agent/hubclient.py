@@ -133,7 +133,8 @@ class HubClient:
     # HTTP -----------------------------------------------------------------------------------------------
     async def get_bytes(self, path: str, timeout: float = 5.0) -> bytes | None:
         try:
-            async with self.session.get(self.base + path, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            async with self.session.get(self.base + path, headers=self._auth(),
+                                        timeout=aiohttp.ClientTimeout(total=timeout)) as r:
                 if r.status != 200:
                     return None
                 return await r.read()
@@ -148,6 +149,23 @@ class HubClient:
             return json.loads(b)
         except ValueError:
             return None
+
+    def _auth(self) -> dict:
+        """Pilot-only HTTP routes (/watch/*): the pairing code as a header (loopback needs none on an open hub)."""
+        return {"X-Pair-Code": self.code} if self.code else {}
+
+    async def http_json(self, method: str, path: str, body: dict | None = None, timeout: float = 20.0):
+        """-> (status, parsed json or text); status 0 = no connection. For the hub's /watch/* proxy (POST/DELETE)."""
+        try:
+            async with self.session.request(method, self.base + path, json=body, headers=self._auth(),
+                                            timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                raw = await r.read()
+                try:
+                    return r.status, json.loads(raw)
+                except ValueError:
+                    return r.status, raw.decode("utf-8", "replace")[:300]
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+            return 0, f"{type(e).__name__}: {e}"[:200]
 
     async def camera_jpeg(self, w: int = 640) -> bytes | None:
         """Latest camera frame: go2mem's /camera/latest.jpg?w=, else /snapshot.jpg resized here."""

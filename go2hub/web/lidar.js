@@ -1,7 +1,8 @@
-// LiDAR view: GO2LIDR1 frames (odom frame, z up) as a height-coloured point cloud,
-// robot pose marker and trail. three.js 0.186.0, vendored in web/vendor/.
+// LiDAR view: GO2LIDR1 frames (odom frame, z up) as a height-coloured point cloud, over the hub's accumulated
+// site map (GET /map/cloud, points in M, drawn muted under the live frame through odom <- M), robot (Go2 model posed by pose + imu rpy + joint angles, go2model.js) and trail. three.js 0.186.0, vendored in web/vendor/.
 import * as THREE from "three";
 import { OrbitControls } from "/web/vendor/three-0.186.0/OrbitControls.js";
+import { loadGo2 } from "/web/go2model.js";
 
 const MAGIC = "GO2LIDR1";
 const HEADER = 20; // 8 magic + uint32 count + float64 ts, little-endian
@@ -11,6 +12,9 @@ const PATH_MAX = 400; // contract: at most 200 points; headroom
 const CLICK_SLOP_PX = 6; // pointer travel that still counts as a click, not an orbit drag
 const CLICK_MAX_MS = 600;
 const GOAL_MAX_M = 60; // ignore ground hits near the horizon
+export const MAP_MAX = 200000; // accumulated map points (= the hub's /map/cloud cap); buffers allocated once
+const MAP_MIX = 0.5; // map colour pulled this far toward the background so the live frame reads on top
+const MAP_MIX_PHONE = 0.62; // phone-scan layer a little further back
 
 // float16 -> float32 lookup (65536 entries, built once).
 const F16 = (() => {
@@ -73,21 +77,58 @@ export class LidarView {
     this.geom.setDrawRange(0, 0);
     this.points = new THREE.Points(this.geom, new THREE.PointsMaterial({ size: 0.06, vertexColors: true, sizeAttenuation: true }));
     this.points.frustumCulled = false;
+    this.points.renderOrder = 1;
     this.scene.add(this.points);
+
+    // accumulated map: points stay in M, the group carries odom <- M (setMapAlign); hidden until placed
+    this.mapGroup = new THREE.Group();
+    this.mapGroup.visible = false;
+    this.mapGeom = new THREE.BufferGeometry();
+    this.mapPos = new Float32Array(MAP_MAX * 3);
+    this.mapCol = new Float32Array(MAP_MAX * 3);
+    this.mapRaw = new Float32Array(MAP_MAX * 3); // ramp colour before the background mix (re-mixed on theme change)
+    this.mapLayer = new Uint8Array(MAP_MAX);
+    this.mapBytes = new Uint8Array(MAP_MAX * 6); // base64 decode scratch
+    this.mapN = 0;
+    this.mapGeom.setAttribute("position", new THREE.BufferAttribute(this.mapPos, 3).setUsage(THREE.DynamicDrawUsage));
+    this.mapGeom.setAttribute("color", new THREE.BufferAttribute(this.mapCol, 3).setUsage(THREE.DynamicDrawUsage));
+    this.mapGeom.setDrawRange(0, 0);
+    this.mapPoints = new THREE.Points(this.mapGeom, new THREE.PointsMaterial({ size: 0.045, vertexColors: true, sizeAttenuation: true }));
+    this.mapPoints.frustumCulled = false;
+    this.mapGroup.add(this.mapPoints);
+    this.scene.add(this.mapGroup);
+    this.mapAlign = null; // {x, y, z, yaw} = T_M_odom last applied
+    this.mapWanted = true; // "Full map" (false = "Live only")
+    this.preview = false; // a saved map on its own (not loaded on the hub): no dog, live frame, goals
 
     // ground grid on z = 0
     this.grid = null; // built in applyTheme (GridHelper bakes its colours)
 
-    // robot marker: body box plus a heading wedge
+    // robot: Go2 model (go2model.js) once loaded; until then (or if it fails) a body box plus a heading wedge.
+    // Origin = Go2 base frame (trunk centre) at pose.z.
     this.robot = new THREE.Group();
+    this.robot.rotation.order = "ZYX"; // yaw, then pitch, then roll (imu rpy)
     const body = new THREE.Mesh(new THREE.BoxGeometry(0.70, 0.31, 0.20), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.85 }));
-    body.position.z = 0.1;
+    body.position.z = -0.2;
     const wedgeShape = new THREE.Shape([new THREE.Vector2(0.55, 0), new THREE.Vector2(0.30, 0.14), new THREE.Vector2(0.30, -0.14)]);
     const wedge = new THREE.Mesh(new THREE.ShapeGeometry(wedgeShape), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
-    wedge.position.z = 0.21;
+    wedge.position.z = -0.09;
     this.robot.add(body, wedge);
     this.robotParts = [body, wedge];
     this.scene.add(this.robot);
+    this.dog = null;
+    this.lastTick = performance.now();
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.6); // design-ok: 3D scene light, neutral white
+    this.hemi.position.set(0, 0, 1);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1.8); // design-ok: 3D scene light, neutral white
+    this.sun.position.set(-2, -3, 5); // offset from the robot, follows it (setPose)
+    this.sun.target = this.robot;
+    this.scene.add(this.hemi, this.sun);
+    loadGo2().then((dog) => {
+      this.dog = dog;
+      this.robot.add(dog.root);
+      body.visible = wedge.visible = false;
+    }).catch((e) => console.warn("go2 model not loaded, keeping the box marker", e));
 
     // trail
     this.trailPos = new Float32Array(TRAIL_MAX * 3);
@@ -120,6 +161,11 @@ export class LidarView {
     this.goal.add(ring, pin);
     this.goal.visible = false;
     this.scene.add(this.goal);
+    // external camera events: a pin on the ground at each recent event's ground point (odom)
+    this.camPins = new THREE.Group();
+    this.camPins.renderOrder = 3;
+    this.scene.add(this.camPins);
+    this.camPinXY = [];
     this.navTone = "";
     this.groundZ = -0.31;
     this.goalXY = null;
@@ -133,7 +179,7 @@ export class LidarView {
     cv.addEventListener("pointerdown", (e) => { down = e.button === 0 && e.isPrimary ? { x: e.clientX, y: e.clientY, t: performance.now() } : null; });
     cv.addEventListener("pointerup", (e) => {
       const d = down; down = null;
-      if (!d || !e.isPrimary || Math.hypot(e.clientX - d.x, e.clientY - d.y) > CLICK_SLOP_PX || performance.now() - d.t > CLICK_MAX_MS) return;
+      if (!d || !e.isPrimary || this.preview || Math.hypot(e.clientX - d.x, e.clientY - d.y) > CLICK_SLOP_PX || performance.now() - d.t > CLICK_MAX_MS) return;
       const p = this.groundPoint(e.clientX, e.clientY);
       if (p && this.onGroundClick) this.onGroundClick(p);
     });
@@ -159,6 +205,105 @@ export class LidarView {
     this.robotParts.forEach((m) => m.material.color.copy(ink));
     this.trail.material.color.copy(cssColor("--text-secondary"));
     this.applyNavColor();
+    this.mapBg = this.scene.background.clone();
+    this.mixMapColors();
+  }
+
+  mixMapColors() {
+    const bg = this.mapBg, raw = this.mapRaw, col = this.mapCol, lay = this.mapLayer;
+    if (!bg) return;
+    const dim = this.preview ? 0.25 : 1; // a previewed map is the only thing on screen: near full colour
+    for (let i = 0; i < this.mapN; i++) {
+      const k = (lay[i] === 0 ? MAP_MIX_PHONE : MAP_MIX) * dim, j = i * 3;
+      col[j] = raw[j] + (bg.r - raw[j]) * k;
+      col[j + 1] = raw[j + 1] + (bg.g - raw[j + 1]) * k;
+      col[j + 2] = raw[j + 2] + (bg.b - raw[j + 2]) * k;
+    }
+    this.mapGeom.attributes.color.needsUpdate = true;
+  }
+
+  // One GET /map/cloud answer (enc f16-b64). Decodes into the preallocated buffers; returns the points drawn.
+  setMapCloud(j) {
+    const n = Math.min(j.count | 0, MAP_MAX);
+    const bytes = this.mapBytes;
+    const b64 = (s, out, len) => { // base64 -> out[0..len), no intermediate array
+      const bin = atob(s), m = Math.min(len, bin.length);
+      for (let i = 0; i < m; i++) out[i] = bin.charCodeAt(i);
+      return m;
+    };
+    if (b64(j.data, bytes, n * 6) < n * 6) return 0;
+    const dv = new DataView(bytes.buffer, 0, n * 6);
+    const pos = this.mapPos;
+    let zlo = Infinity;
+    for (let i = 0; i < n * 3; i++) {
+      pos[i] = F16[dv.getUint16(i * 2, true)];
+      if (i % 3 === 2 && pos[i] < zlo) zlo = pos[i];
+    }
+    if (b64(j.layer, this.mapLayer, n) < n) this.mapLayer.fill(1, 0, n);
+    // height colours from the floor (ground_z in M when the hub knows it), same ramp and span as the live frame
+    const z0 = Number.isFinite(j.ground_z) ? j.ground_z : zlo;
+    for (let i = 0; i < n; i++) ramp((pos[i * 3 + 2] - z0) / 2.0, this.mapRaw, i * 3);
+    this.mapN = n;
+    this.mapGeom.setDrawRange(0, n);
+    this.mapGeom.attributes.position.needsUpdate = true;
+    this.mixMapColors();
+    if (n) { this.mapGeom.computeBoundingBox(); this.mapBox = this.mapGeom.boundingBox; }
+    this.syncMapVisible();
+    return n;
+  }
+
+  clearMap() {
+    this.mapN = 0;
+    this.mapGeom.setDrawRange(0, 0);
+    this.syncMapVisible();
+  }
+
+  // T_M_odom {x, y, z, yaw} (M = Rz(yaw) odom + t) or null when the map is not localized (nothing placed).
+  setMapAlign(T) {
+    const ok = T && Number.isFinite(T.x) && Number.isFinite(T.y) && Number.isFinite(T.yaw);
+    const a = this.mapAlign;
+    if (ok && a && a.x === T.x && a.y === T.y && a.z === T.z && a.yaw === T.yaw) return;
+    this.mapAlign = ok ? { x: T.x, y: T.y, z: Number.isFinite(T.z) ? T.z : 0, yaw: T.yaw } : null;
+    this.placeMap();
+  }
+
+  placeMap() {
+    const g = this.mapGroup, a = this.mapAlign;
+    if (this.preview || !a) { g.position.set(0, 0, 0); g.rotation.set(0, 0, 0); }
+    else { // odom = Rz(-yaw) (M - t)
+      const c = Math.cos(a.yaw), s = Math.sin(a.yaw);
+      g.rotation.set(0, 0, -a.yaw);
+      g.position.set(-(c * a.x + s * a.y), -(-s * a.x + c * a.y), -a.z);
+    }
+    this.syncMapVisible();
+  }
+
+  setMapWanted(on) { this.mapWanted = on; this.syncMapVisible(); }
+
+  syncMapVisible() {
+    this.mapGroup.visible = this.mapN > 0 && (this.preview || (this.mapWanted && this.mapAlign !== null));
+  }
+
+  // Saved-map preview: that map alone in its own frame, camera fitted to it; off = back to the live scene.
+  setPreview(on) {
+    if (on === this.preview) return;
+    this.preview = on;
+    for (const o of [this.points, this.robot, this.trail, this.path, this.pathDots, this.goal, this.camPins]) o.visible = !on;
+    if (!on) this.goal.visible = !!this.goalXY;
+    this.renderer.domElement.style.cursor = on ? "" : this.goalEnabled ? "crosshair" : "";
+    this.placeMap();
+    this.mixMapColors();
+    if (on) this.fitMap(); else this.resetView();
+  }
+
+  fitMap() {
+    const b = this.mapBox;
+    if (!b || !this.mapN) return;
+    const cx = (b.min.x + b.max.x) / 2, cy = (b.min.y + b.max.y) / 2, r = Math.max(2, Math.hypot(b.max.x - b.min.x, b.max.y - b.min.y) / 2);
+    this.controls.target.set(cx, cy, b.min.z);
+    this.camera.position.set(cx - r * 0.9, cy - r * 0.9, b.min.z + r * 1.1);
+    this.userMoved = true;
+    this.controls.update();
   }
 
   applyNavColor() {
@@ -171,7 +316,7 @@ export class LidarView {
 
   setGoalEnabled(on) {
     this.goalEnabled = on;
-    this.renderer.domElement.style.cursor = on ? "crosshair" : "";
+    this.renderer.domElement.style.cursor = on && !this.preview ? "crosshair" : "";
   }
 
   // Ground plane (odom z) the clicks hit and the path is drawn on.
@@ -208,8 +353,27 @@ export class LidarView {
     this.pathGeom.attributes.position.needsUpdate = true;
     if (this.goalXY && Number.isFinite(this.goalXY.x) && Number.isFinite(this.goalXY.y)) {
       this.goal.position.set(this.goalXY.x, this.goalXY.y, z);
-      this.goal.visible = true;
+      this.goal.visible = !this.preview;
     } else this.goal.visible = false;
+  }
+
+  // [{x, y, label}] in odom, newest first; the newest is solid, older ones fade
+  setCameraPins(pins) {
+    const key = JSON.stringify(pins.map((p) => [p.x.toFixed(2), p.y.toFixed(2)])) + this.groundZ.toFixed(2);
+    if (key === this.camPinKey) return;
+    this.camPinKey = key;
+    this.camPinXY = pins;
+    for (const c of [...this.camPins.children]) { this.camPins.remove(c); c.geometry.dispose(); c.material.dispose(); }
+    const col = cssColor("--warning-fg"), z = this.groundZ + 0.03;
+    pins.forEach((p, i) => {
+      const op = i === 0 ? 1 : Math.max(0.25, 0.8 - i * 0.1);
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.2, 32), new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: op }));
+      const dot = new THREE.Mesh(new THREE.CircleGeometry(0.05, 16), new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: op }));
+      ring.position.set(p.x, p.y, z); dot.position.set(p.x, p.y, z);
+      ring.renderOrder = dot.renderOrder = 3;
+      this.camPins.add(ring, dot);
+    });
+    this.camPins.visible = !this.preview;
   }
 
   resize() {
@@ -235,9 +399,10 @@ export class LidarView {
     const prev = this.pose;
     const dx = pose.x - prev.x, dy = pose.y - prev.y, dz = pose.z - prev.z;
     this.pose = { ...pose };
-    this.robot.position.set(pose.x, pose.y, pose.z - 0.3);
+    this.robot.position.set(pose.x, pose.y, pose.z);
     this.robot.rotation.z = pose.yaw;
-    if (this.follow) {
+    this.sun.position.set(pose.x - 2, pose.y - 3, pose.z + 5);
+    if (this.follow && !this.preview) {
       // move camera and target together so the user's orbit angle is kept
       this.controls.target.x += dx; this.controls.target.y += dy; this.controls.target.z += dz;
       this.camera.position.x += dx; this.camera.position.y += dy; this.camera.position.z += dz;
@@ -254,6 +419,18 @@ export class LidarView {
     }
   }
 
+  // imu [roll, pitch, yaw] (rad) or null; yaw comes from the pose
+  setAttitude(rpy) {
+    const ok = Array.isArray(rpy) && Number.isFinite(rpy[0]) && Number.isFinite(rpy[1]);
+    this.robot.rotation.x = ok ? rpy[0] : 0;
+    this.robot.rotation.y = ok ? rpy[1] : 0;
+  }
+
+  // 12 joint angles (rad, LowState motor order) or null -> stand pose for bodyHeight
+  setJoints(q, bodyHeight) {
+    if (this.dog) this.dog.setJoints(q, bodyHeight);
+  }
+
   setFrame(f) {
     let zmin = Infinity;
     for (let i = 2; i < f.count * 3; i += 3) if (f.xyz[i] < zmin) zmin = f.xyz[i];
@@ -266,6 +443,9 @@ export class LidarView {
   }
 
   tick() {
+    const now = performance.now();
+    if (this.dog) this.dog.update((now - this.lastTick) / 1000);
+    this.lastTick = now;
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }

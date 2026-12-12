@@ -64,7 +64,7 @@ CODES = {
 }
 UNSUPPORTED = {3203}  # code that greys a command out
 # Allowed while Stop is latched: how you reposition the dog safely (design decision 2026-12-10).
-STOP_OK = {"stand", "lie_down", "sit_down", "sit"}
+STOP_OK = {"stand", "rise_sit", "lie_down", "sit_down", "sit"}
 TOGGLE_SUSPEND_MAX_S = 30.0  # a handstand left "on" stops suspending the fall check after this
 
 

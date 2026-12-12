@@ -92,6 +92,8 @@ h2 { font-size: var(--type-label-size); line-height: var(--type-label-line); fon
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: calc(var(--space) * 3); padding: calc(var(--space) * 3) var(--layout-card-inset); }
 .card-head > div:first-child { display: flex; flex-direction: column; min-width: 0; }
 
+.video-col { grid-area: video; display: flex; flex-direction: column; gap: var(--layout-inset-gap); min-width: 0; min-height: 0; }
+.video-col > .video-card { flex: 1 1 auto; min-height: 240px; }
 .video-card { grid-area: video; position: relative; background: var(--bg-scrim); }
 .video-card img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }
 .video-card .empty {
@@ -157,6 +159,18 @@ kbd {
   transition: background-color var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
 }
 .seg button[aria-checked="true"] { background: var(--bg-raised); color: var(--text-primary); }
+.seg.sm button { height: 32px; padding: 0 calc(var(--space) * 3); white-space: nowrap; }
+.select {
+  height: 36px; max-width: 180px; padding: 0 calc(var(--space) * 3); border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline); background: var(--bg-raised); color: var(--text-primary);
+  font: inherit; font-size: var(--type-label-size); font-weight: 500; cursor: pointer; text-overflow: ellipsis;
+}
+.select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.map-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--space) * 2) calc(var(--space) * 3);
+  padding: calc(var(--space) * 2) var(--layout-card-inset); border-top: 1px solid var(--border-hairline);
+}
+.map-bar #mapInfo { flex: 1 1 0; min-width: 0; }
 
 /* Safety: Stop (tap, stays standing) and Kill (hold 1 s, motors off). */
 .safety {
@@ -243,6 +257,9 @@ dialog input {
   .lidar { flex: none; height: 300px; }
   .ctl { grid-template-columns: minmax(0, 1fr); gap: var(--layout-card-gap); }
   .btn.sm { height: var(--layout-touch-target); }
+  .seg.sm button { height: 38px; }
+  .map-bar #mapInfo { flex-basis: 100%; }
+  .select { height: var(--layout-touch-target); max-width: none; flex: 1 1 0; min-width: 0; }
   /* row 1: status + cancel (kept 44 px so the view below never jumps), row 2: dry-run tag + hint */
   .nav { flex-wrap: wrap; row-gap: calc(var(--space) * 1); }
   .nav-status { flex: 1 1 0; min-height: var(--layout-touch-target); order: 1; }
@@ -269,3 +286,52 @@ dialog input {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* map picker menu (LiDAR header) */
+.menu { position: relative; }
+.menu .btn { display: inline-flex; align-items: center; gap: calc(var(--space) * 1.5); max-width: 200px; }
+.menu .btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-list {
+  position: absolute; top: calc(100% + 4px); right: 0; z-index: 20; min-width: 200px; max-width: 280px;
+  padding: var(--space); border-radius: calc(var(--space) * 3); border: 1px solid var(--border-hairline);
+  background: var(--bg-raised); box-shadow: var(--shadow-overlay); display: flex; flex-direction: column;
+}
+.menu-list[hidden] { display: none; }
+.menu-list button {
+  text-align: left; height: 36px; padding: 0 calc(var(--space) * 3); border: 0; border-radius: calc(var(--space) * 2);
+  background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--type-label-size); font-weight: 500;
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.menu-list button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.menu-list button[aria-checked="true"] { color: var(--text-primary); background: var(--bg-hover); }
+.menu-list button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.map-bar .seg { flex: none; width: auto; }
+
+/* external cameras (PROTOCOL.md "External cameras (contract v1)"): source switcher + event boxes on the live view */
+.cam-seg { position: absolute; left: calc(var(--space) * 3); top: calc(var(--space) * 3); max-width: calc(100% - var(--space) * 6); overflow-x: auto; opacity: 0.92; }
+.cam-boxes { position: absolute; inset: 0; pointer-events: none; }
+.cam-box {
+  position: absolute; border: 2px solid var(--warning-fg); border-radius: var(--radius-xs);
+  box-shadow: 0 0 0 1px var(--bg-scrim);
+}
+.cam-box span {
+  position: absolute; left: -2px; bottom: 100%; margin-bottom: 2px; padding: 1px calc(var(--space) * 1.5);
+  border-radius: var(--radius-pill); background: var(--bg-scrim); color: var(--text-on-scrim);
+  font-size: var(--type-caption-size); line-height: var(--type-caption-line); white-space: nowrap; max-width: 60vw;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Watch rules (contract v1.1): standing orders under the camera view */
+.rules { list-style: none; margin: 0; padding: 0 var(--layout-card-inset); display: flex; flex-direction: column; }
+.rules li { display: flex; align-items: center; gap: calc(var(--space) * 3); padding: calc(var(--space) * 2) 0; border-top: 1px solid var(--border-hairline); min-width: 0; }
+.rules li:first-child { border-top: 0; }
+.rules .rule-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.rules .rule-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rules li[data-active="false"] .rule-text { color: var(--text-tertiary); }
+.rules .empty-row { color: var(--text-secondary); font-size: var(--type-caption-size); }
+.rule-add { display: flex; gap: calc(var(--space) * 2); padding: calc(var(--space) * 3) var(--layout-card-inset) calc(var(--space) * 4); }
+.rule-add input {
+  flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 calc(var(--space) * 3); border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong); background: var(--bg-sunken); color: var(--text-primary); font: inherit;
+}
+.rule-add input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }

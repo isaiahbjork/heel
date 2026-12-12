@@ -1,7 +1,7 @@
 import SceneKit
 import SwiftUI
 
-/// 3D LiDAR view: points coloured by height, the robot as a heading marker.
+/// 3D LiDAR view: points coloured by height, the robot as the jointed Go2 model.
 /// One finger orbits, two fingers pan, pinch zooms (SceneKit's camera control). Double-tap recentres.
 /// Long-press on the floor (large view, DimOS running) sends a navigation goal there; the planner's path
 /// is drawn as a ribbon just above the floor, the goal as a ring and pole.
@@ -67,6 +67,7 @@ struct LidarView: UIViewRepresentable {
         let cloudNode = SCNNode()
         let robotNode = SCNNode()
         let cameraNode = SCNNode()
+        let dog = Go2Dog()
         weak var view: SCNView?
         weak var hub: HubClient?
         var compact = false
@@ -98,26 +99,14 @@ struct LidarView: UIViewRepresentable {
             goalNode.isHidden = true
             scene.rootNode.addChildNode(goalNode)
 
-            // Robot: a body box plus a cone pointing along its heading (+x of the robot).
-            let ink = UIColor(DS.ColorToken.textOnScrim)
-            let body = SCNBox(width: 0.6, height: 0.18, length: 0.3, chamferRadius: 0.04)
-            body.firstMaterial?.diffuse.contents = ink
-            body.firstMaterial?.lightingModel = .constant
-            let bodyNode = SCNNode(geometry: body)
-            bodyNode.position = SCNVector3(0, 0, 0)
-            let cone = SCNCone(topRadius: 0, bottomRadius: 0.12, height: 0.3)
-            cone.firstMaterial?.diffuse.contents = UIColor(DS.ColorToken.criticalFg)
-            cone.firstMaterial?.lightingModel = .constant
-            let coneNode = SCNNode(geometry: cone)
-            coneNode.eulerAngles.z = -.pi / 2
-            coneNode.position = SCNVector3(0.45, 0, 0)
+            // Robot: the jointed Go2 model (Go2Model.swift), legs from state.joints; +x of the robot = its heading.
+            robotNode.addChildNode(dog.node)
+            Go2Model.addLights(to: scene)
             // Footprint ring, 1 m across, under the body, for scale.
             // Odom z of the floor vs the pose is UNVERIFIED on the real dog (pose z drawn as-is).
             let ring = SCNTorus(ringRadius: 0.5, pipeRadius: 0.008)
             ring.firstMaterial?.diffuse.contents = UIColor(DS.ColorToken.textOnScrim).withAlphaComponent(0.6)
             ring.firstMaterial?.lightingModel = .constant
-            robotNode.addChildNode(bodyNode)
-            robotNode.addChildNode(coneNode)
             let ringNode = SCNNode(geometry: ring)
             ringNode.position = SCNVector3(0, -0.25, 0)
             robotNode.addChildNode(ringNode)
@@ -139,6 +128,9 @@ struct LidarView: UIViewRepresentable {
             pose = p
             robotNode.position = SCNVector3(Float(p.x), Float(p.z), Float(-p.y))
             robotNode.eulerAngles.y = Float(p.yaw)
+            if let s = hub?.state {
+                dog.update(joints: s.joints, age: s.jointsAge, bodyHeight: s.bodyHeight, roll: s.roll, pitch: s.pitch)
+            }
         }
 
         /// Camera behind and above the robot, looking past it.

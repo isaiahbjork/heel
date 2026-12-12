@@ -9,6 +9,8 @@ The hub starts DimOS itself (go2hub/dimosproc.py): `--dimos dry` (default, Plan 
 code), `off`. With a code DimOS always runs drive-capable; Plan/Drive is the hub's gate, switched instantly by the app
 (`dimos_mode`, no restart). Control rules: docs/PROTOCOL.md "Control rules v2". Log: go2hub/captures/dimos.log.
 `--agent on` also runs the Claude agent (go2agent, go2hub/agentproc.py; log go2hub/captures/agent.log).
+`--watch on` (default when Watch is installed) runs Watch, the fixed-camera service (go2hub/watchproc.py; log
+go2hub/captures/watch.log).
 """
 import argparse
 import asyncio
@@ -19,6 +21,7 @@ import signal
 
 from aiohttp import web
 
+from . import config
 from .config import read_aes_key
 from .link import RealLink, ReplayLink
 from .server import Hub
@@ -60,6 +63,11 @@ async def amain(a) -> None:
 
         hub.agent.proc = AgentProc(a.port, mode="on", code=code)
         hub.agent.proc.start()
+    if a.watch == "on":
+        from .watchproc import WatchProc
+
+        hub.watch_proc = WatchProc(a.port, mode="on", hub_code=code)
+        hub.watch_proc.start()
     advert = None
     if not a.no_bonjour and not a.sim:
         from .bonjour import Advert
@@ -82,6 +90,8 @@ async def amain(a) -> None:
         await hub.dimos_proc.close()  # before the link goes: DimOS is a client of this hub
     if hub.agent.proc is not None:
         await hub.agent.proc.close()
+    if hub.watch_proc is not None:
+        await hub.watch_proc.close()
     await link.disconnect()  # release the dog's one WebRTC slot
     if advert:
         await advert.stop()
@@ -95,7 +105,7 @@ async def amain(a) -> None:
 def _last_dimos_mode() -> str:
     """The Plan only / Drive choice survives hub restarts (~/.go2hub_dimos_mode, written on every switch)."""
     try:
-        m = (Path.home() / ".go2hub_dimos_mode").read_text().strip()
+        m = config.mode_file().read_text().strip()
     except OSError:
         return "dry"
     return m if m in ("dry", "drive", "off") else "dry"
@@ -123,6 +133,9 @@ def main():
     p.add_argument("--new-code", action="store_true", help="rotate the pairing code")
     p.add_argument("--agent", choices=("on", "off"), default=os.environ.get("GO2HUB_AGENT", "off"),
                    help="run the Claude agent (go2agent; key in ~/.anthropic_api_key)")
+    from .watchproc import default_mode as _watch_default
+    p.add_argument("--watch", choices=("on", "off"), default=_watch_default(),
+                   help="run Watch (fixed cameras, go2hub/watchproc.py); default on when it is installed")
     p.add_argument("--dimos", choices=("dry", "drive", "off", "none"), default=os.environ.get("GO2HUB_DIMOS") or _last_dimos_mode(),
                    help="DimOS planner the hub runs: dry = plans only (default), drive = sends moves (needs the "
                         "pairing code), off = not started (the app can start it), none = not managed at all")
@@ -130,7 +143,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     # The driver logs every data-channel message at INFO on the root logger; keep ours, quiet the rest.
     logging.getLogger().setLevel(logging.WARNING)
-    for name in ("go2hub", "go2hub.link", "go2hub.discover", "go2hub.dimos", "go2hub.safety", "go2hub.agent"):
+    for name in ("go2hub", "go2hub.link", "go2hub.discover", "go2hub.dimos", "go2hub.safety", "go2hub.agent",
+                 "go2hub.cameras"):
         logging.getLogger(name).setLevel(logging.INFO)
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     asyncio.run(amain(a))
