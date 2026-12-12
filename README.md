@@ -198,8 +198,8 @@ and skip otherwise.
 - [DimOS](https://github.com/dimensionalOS/dimos) by Dimensional (Apache-2.0) provides the navigation stack this
   project plugs into: costmap, A* planning, the local planner and the module system. Thank you to the
   Dimensional team.
-<!-- TODO(Isaiah): replace the next line with the exact wording you want for the Go2 grant (who, what, when). -->
-- Thank you to Dimensional for the Go2 robot grant that made this project possible.
+- Thank you to [Dimensional](https://github.com/dimensionalOS/dimos) for the Unitree Go2 Air grant that made this
+  project possible.
 - [unitree_webrtc_connect](https://pypi.org/project/unitree_webrtc_connect/) for the Go2 WebRTC driver.
 - [three.js](https://threejs.org) (MIT) for the cockpit's 3D view, and
   [AprilRobotics/apriltag-imgs](https://github.com/AprilRobotics/apriltag-imgs) (BSD-2-Clause) for the tag pattern.

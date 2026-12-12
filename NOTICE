@@ -11,8 +11,8 @@ DimOS (dimensionalOS/dimos)
   - go2dimos/ subclasses and wires DimOS modules (connection, A* planner, blueprints); it imports dimos==0.0.14
     at runtime and does not vendor DimOS source.
   - patches/*.patch are diffs against files of the dimos 0.0.14 wheel and contain DimOS source lines as context.
-  - go2dimos/footprint_guard.py was written as a proposed DimOS module (dimos/navigation/teleop_guard) and
-    carries the DimOS Apache-2.0 file header for that reason.
+  - go2dimos/footprint_guard.py is original work (Isaiah Bjorklund), also proposed upstream to DimOS as
+    dimos/navigation/teleop_guard.
 
 three.js 0.186.0
   https://github.com/mrdoob/three.js
