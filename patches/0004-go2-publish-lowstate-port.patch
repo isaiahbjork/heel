@@ -1,0 +1,18 @@
+--- a/dimos/robot/unitree/go2/connection.py
++++ b/dimos/robot/unitree/go2/connection.py
+@@ -277,6 +277,7 @@
+     color_image: Out[Image]
+     camera_info: Out[CameraInfo]
+     tf: Out[TFMessage]
++    lowstate: Out[LowStateMsg]
+ 
+     connection: Go2ConnectionProtocol
+     camera_info_static: CameraInfo = _camera_info_static()
+@@ -467,6 +468,7 @@
+     def _on_lowstate(self, msg: LowStateMsg) -> None:
+         """Cache the latest low-level state push (battery, IMU, motors, etc.)."""
+         self._latest_lowstate = msg
++        self.lowstate.publish(msg)
+ 
+     @skill
+     def get_battery_soc(self) -> int | None:

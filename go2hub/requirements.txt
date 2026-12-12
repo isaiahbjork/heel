@@ -1,0 +1,15 @@
+# go2hub venv: .venv-cam (rebuild with rebuild_venv.sh; never edit site-packages by hand)
+unitree_webrtc_connect==2.4.1
+pillow
+numpy
+lz4
+aiohttp>=3.9
+zeroconf>=0.130
+pytest>=8
+# camera memory (go2hub/memory.py): CLIP image/text embeddings. Weights MobileCLIP2-S2 dfndr2b (~398 MB) download
+# on first use into ~/.cache/huggingface; torch reuses the wheel the DimOS venv already has in the uv cache.
+torch==2.15.0
+torchvision==0.29.2
+open_clip_torch==4.3.0
+timm==1.0.32
+anthropic>=2.20  # go2agent (Claude agent; the hub runs it from this venv with --agent on)

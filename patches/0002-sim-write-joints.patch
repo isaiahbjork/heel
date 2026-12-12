@@ -1,0 +1,10 @@
+--- a/dimos/simulation/mujoco/mujoco_process.py
++++ b/dimos/simulation/mujoco/mujoco_process.py
+@@ -151,6 +151,7 @@
+             pos = data.qpos[0:3].copy()
+             quat = data.qpos[3:7].copy()  # (w, x, y, z)
+             shm.write_odom(pos, quat, time.time())
++            shm.write_joints(data.qpos.copy())
+ 
+             current_time = time.time()
+ 

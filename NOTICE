@@ -1,0 +1,30 @@
+go2-open (working name)
+Copyright 2026 Isaiah Bjorklund
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It builds on and includes material from the following third-party projects:
+
+DimOS (dimensionalOS/dimos)
+  https://github.com/dimensionalOS/dimos
+  Copyright Dimensional Inc. Licensed under the Apache License, Version 2.0.
+  - go2dimos/ subclasses and wires DimOS modules (connection, A* planner, blueprints); it imports dimos==0.0.14
+    at runtime and does not vendor DimOS source.
+  - patches/*.patch are diffs against files of the dimos 0.0.14 wheel and contain DimOS source lines as context.
+  - go2dimos/footprint_guard.py was written as a proposed DimOS module (dimos/navigation/teleop_guard) and
+    carries the DimOS Apache-2.0 file header for that reason.
+
+three.js 0.186.0
+  https://github.com/mrdoob/three.js
+  Copyright 2010-2026 three.js authors. MIT License (go2hub/web/vendor/three-0.186.0/LICENSE).
+  Unmodified copies of three.module.js, three.core.js and OrbitControls.js in go2hub/web/vendor/three-0.186.0/.
+
+AprilTag tag36h11 pattern
+  https://github.com/AprilRobotics/apriltag-imgs
+  Copyright AprilRobotics. BSD 2-Clause License.
+  The 6 x 6 data bits of tag36h11 id 0 are reproduced in ios/Sources/Scan/TagDetector.swift and
+  go2scan/tag/make_tag_pdf.py (and the generated go2scan/tag/*.pdf / *.png).
+
+Runtime dependencies (not vendored; installed by pip/uv, each under its own license) include
+unitree_webrtc_connect, aiohttp, zeroconf, numpy, Pillow, lz4, torch, open_clip_torch, timm and the Anthropic
+Python SDK.

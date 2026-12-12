@@ -1,0 +1,2 @@
+three.js 0.186.0 (MIT, LICENSE here), unmodified copies of build/three.module.js, build/three.core.js and examples/jsm/controls/OrbitControls.js from the npm package three@0.186.0.
+OrbitControls imports "three": index.html maps it with an import map. No build step.

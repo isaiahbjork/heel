@@ -1,0 +1,44 @@
+name: Go2Stick
+options:
+  bundleIdPrefix: com.example
+targets:
+  Go2Stick:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Go2
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        ITSAppUsesNonExemptEncryption: false
+        # Plain HTTP/WS to the hub on the Mac (LAN IP or .local). Never NSAllowsArbitraryLoads.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSCameraUsageDescription: "Go2 uses the camera and LiDAR to place the dog's map in AR and to see the tag on its back."
+        NSLocalNetworkUsageDescription: "Go2 finds the hub on your Mac over Wi-Fi and streams the dog's video, LiDAR and controls through it."
+        NSBonjourServices:
+          - _go2hub._tcp
+        UIApplicationSupportsIndirectInputEvents: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.go2app  # set your own
+        DEVELOPMENT_TEAM: ""  # set your own Apple team ID
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        # go2scan: add GO2SCAN here when Sources/Scan/ScanModeView.swift lands (ScanHost.swift then presents it):
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) GO2SCAN"  # go2scan files are in Sources/Scan/

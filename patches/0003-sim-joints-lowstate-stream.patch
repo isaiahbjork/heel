@@ -1,0 +1,67 @@
+--- a/dimos/robot/unitree/mujoco_connection.py
++++ b/dimos/robot/unitree/mujoco_connection.py
+@@ -46,6 +46,7 @@
+ from dimos.msgs.sensor_msgs.Image import Image, ImageFormat
+ from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
+ from dimos.robot.unitree.type.odometry import Odometry
++from dimos.robot.unitree.type.lowstate import LowStateMsg
+ from dimos.simulation.mujoco.constants import (
+     LAUNCHER_PATH,
+     LIDAR_FPS,
+@@ -91,6 +92,7 @@
+         self._last_video_seq = 0
+         self._last_odom_seq = 0
+         self._last_lidar_seq = 0
++        self._last_joints_seq = 0
+         self._stop_timer: threading.Timer | None = None
+ 
+         self._stream_threads: list[threading.Thread] = []
+@@ -346,6 +348,36 @@
+ 
+         return None
+ 
++    def get_joints_message(self) -> LowStateMsg | None:
++        """Live joint angles (rad) in qpos order, as a lowstate message."""
++        if self.shm_data is None:
++            return None
++
++        joints, seq = self.shm_data.read_joints()
++        if seq > self._last_joints_seq and joints is not None:
++            self._last_joints_seq = seq
++            n = 12  # Go1/Go2: 4 legs x (hip, thigh, calf), qpos order
++            qpos = joints[7:7 + n]  # skip free-joint (xyz + quat)
++            return {
++                "type": "msg",
++                "topic": "rt/lf/lowstate",
++                "data": {
++                    "imu_state": {"rpy": [0.0, 0.0, 0.0]},
++                    "motor_state": [
++                        {"q": float(qpos[i]), "temperature": 0, "lost": 0,
++                         "reserve": [0, 0]}
++                        for i in range(n)
++                    ],
++                    "bms_state": {"version_high": 0, "version_low": 0, "soc": 100,
++                                  "current": 0, "cycle": 0, "bq_ntc": [], "mcu_ntc": []},
++                    "foot_force": [0, 0, 0, 0],
++                    "temperature_ntc1": 0,
++                    "power_v": 0.0,
++                },
++            }
++
++        return None
++
+     def _create_stream(
+         self,
+         getter: Callable[[], T | None],
+@@ -402,8 +434,9 @@
+ 
+     @functools.cache
+     def lowstate_stream(self) -> Observable[Any]:
+-        # Sim has no low-level state (battery/IMU) stream — emit nothing.
+-        return empty()
++        # Sim has no battery/IMU state — but it does stream joint angles,
++        # which the web twin avatar uses to mirror the real gait.
++        return self._create_stream(self.get_joints_message, ODOM_FREQUENCY, "Joints")
+ 
+     def move(self, twist: Twist, duration: float = 0.0) -> bool:
+         if self._is_cleaned_up or self.shm_data is None:

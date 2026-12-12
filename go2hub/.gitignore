@@ -1,0 +1,5 @@
+captures/
+__pycache__/
+.pytest_cache/
+maps/
+memory/

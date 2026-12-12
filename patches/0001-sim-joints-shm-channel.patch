@@ -1,0 +1,56 @@
+--- a/dimos/simulation/mujoco/shared_memory.py
++++ b/dimos/simulation/mujoco/shared_memory.py
+@@ -33,6 +33,8 @@
+ _depth_size = VIDEO_WIDTH * VIDEO_HEIGHT * 4  # float32 = 4 bytes
+ # Odometry buffer: position(3) + quaternion(4) + timestamp(1) = 8 floats
+ _odom_size = 8 * 8  # 8 float64 values
++# Joint buffer: 20 joint positions (float64) for the web twin avatar
++_joints_size = 20 * 8  # 20 float64 values
+ # Command buffer: linear(3) + angular(3) = 6 floats
+ _cmd_size = 6 * 4  # 6 float32 values
+ # Lidar message buffer: for serialized lidar data
+@@ -48,6 +50,7 @@
+     "depth_left": _depth_size,
+     "depth_right": _depth_size,
+     "odom": _odom_size,
++    "joints": _joints_size,
+     "cmd": _cmd_size,
+     "lidar": _lidar_size,
+     "lidar_len": 4,
+@@ -71,6 +74,7 @@
+     depth_left: SharedMemory
+     depth_right: SharedMemory
+     odom: SharedMemory
++    joints: SharedMemory
+     cmd: SharedMemory
+     lidar: SharedMemory
+     lidar_len: SharedMemory
+@@ -147,6 +151,12 @@
+         odom_array[7] = timestamp
+         self._increment_seq(2)
+ 
++    def write_joints(self, qpos: NDArray[Any]) -> None:
++        n = min(20, len(qpos))
++        joints_array: NDArray[Any] = np.ndarray((20,), dtype=np.float64, buffer=self.shm.joints.buf)
++        joints_array[:n] = qpos[:n]
++        self._increment_seq(5)
++
+     def write_lidar(self, lidar_msg: PointCloud2) -> None:
+         data = pickle.dumps(lidar_msg)
+         data_len = len(data)
+@@ -235,6 +245,15 @@
+             return (pos, quat, timestamp), seq
+         return None, 0
+ 
++    def read_joints(self) -> tuple[NDArray[Any] | None, int]:
++        seq = self._get_seq(5)
++        if seq > 0:
++            joints_array: NDArray[Any] = np.ndarray(
++                (20,), dtype=np.float64, buffer=self.shm.joints.buf
++            )
++            return joints_array.copy(), seq
++        return None, 0
++
+     def write_command(self, linear: NDArray[Any], angular: NDArray[Any]) -> None:
+         cmd_array: NDArray[Any] = np.ndarray((6,), dtype=np.float32, buffer=self.shm.cmd.buf)
+         cmd_array[0:3] = linear
