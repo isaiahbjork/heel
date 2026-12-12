@@ -18,9 +18,9 @@ rule lives in the hub.
 > cockpit's Space / Esc). Several behaviours are marked UNVERIFIED in `docs/PROTOCOL.md`: they were not measured
 > on a real dog. No warranty (see LICENSE).
 
-| App home (real dog) | Go here on the live 3D LiDAR map | Mac cockpit (replay) |
+| App home (real dog) | Go here on the live 3D LiDAR map | Mac cockpit (real dog) |
 |---|---|---|
-| <img src="docs/screenshots/real-home.jpg" width="260"> | <img src="docs/screenshots/real-map-goal.jpg" width="260"> | <img src="docs/screenshots/cockpit-replay.jpg" width="260"> |
+| <img src="docs/screenshots/real-home.jpg" width="260"> | <img src="docs/screenshots/real-map-goal.jpg" width="260"> | <img src="docs/screenshots/cockpit-live.jpg" width="260"> |
 
 ## What it does
 
