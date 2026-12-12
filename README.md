@@ -2,6 +2,11 @@
 
 iPhone + Mac control for the Unitree Go2, with a Claude agent that can find things.
 
+<p align="center">
+  <img src="docs/find-the-ball.gif" width="300" alt="Asking the agent to find the ball: it checks its memory, drives to where it last saw a ball, looks through the camera and reports it (6x speed)">
+</p>
+<p align="center"><em>"Go find the ball": the agent checks spatial memory, plans viewpoints, walks the real dog there and confirms it on camera (6x speed).</em></p>
+
 An iPhone app and a Mac hub for driving a Unitree Go2 over its local WebRTC link.
 
 The hub holds the dog's single WebRTC connection and shares it over HTTP / WebSocket / Bonjour, so the phone
@@ -13,9 +18,9 @@ rule lives in the hub.
 > cockpit's Space / Esc). Several behaviours are marked UNVERIFIED in `docs/PROTOCOL.md`: they were not measured
 > on a real dog. No warranty (see LICENSE).
 
-| App home (mock hub) | Navigate, 3D map (sim dog) | Mac cockpit (replay) |
+| App home (real dog) | Go here on the live 3D LiDAR map | Mac cockpit (replay) |
 |---|---|---|
-| ![](docs/screenshots/app-home.png) | ![](docs/screenshots/app-navigate-3d-sim.png) | ![](docs/screenshots/cockpit-replay.jpg) |
+| <img src="docs/screenshots/real-home.jpg" width="260"> | <img src="docs/screenshots/real-map-goal.jpg" width="260"> | <img src="docs/screenshots/cockpit-replay.jpg" width="260"> |
 
 ## What it does
 
