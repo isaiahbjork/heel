@@ -184,6 +184,10 @@ class Hub:
         from .reports import Reports
         self.reports = Reports(self)  # per-task report bundles (go2hub/reports.py)
         self.cameras = Cameras(self)  # external fixed cameras (PROTOCOL.md "External cameras (contract v1)")
+        from .rider import Rider
+        self.rider = Rider(self)  # phone on the dog's back: camera, mic, speaker (PROTOCOL.md "Rider phone (v1)")
+        from .dogaudio import DogAudio
+        self.audio = DogAudio(self)  # two-way dog audio: listen / talk (PROTOCOL.md "Dog audio (v1)")
         self.watch_proc = None  # go2hub.watchproc.WatchProc (set by __main__ with --watch on)
 
     # sink --------------------------------------------------------------------
@@ -299,6 +303,7 @@ class Hub:
         return self.brake.limit(vx, vy, wz)
 
     def state_msg(self) -> dict:
+        self.audio.tick()
         s = self.sport or {}
         pose, _ = self.current_pose()
         if self.brake is not None and not self.safety.moving:
@@ -339,6 +344,9 @@ class Hub:
             "dimos_proc": self.dimos_info(),
             "agent": self.agent.summary(),
             "cameras": self.cameras.summary(),
+            "riders": self.rider.summary(),
+            "audio_sources": self.audio.summary_sources(),
+            "audio_sinks": self.audio.summary_sinks(),
             "watch": self.watch_summary(),
             "ts": time.time(),
         }
@@ -753,7 +761,21 @@ class Hub:
     async def h_snapshot(self, req):
         if self.jpeg is None:
             return web.Response(status=503, text="no video yet")
-        return web.Response(body=self.jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        body = self.jpeg
+        try:
+            max_w = int(req.query.get("max_w", 0))
+        except ValueError:
+            max_w = 0
+        if 64 <= max_w < 4096:  # cockpit thumbnails: scaled once per frame, shared by every viewer
+            hit = getattr(self, "_snap_scaled", None)
+            if hit and hit[0] is body and hit[1] == max_w:
+                body = hit[2]
+            else:
+                from .cameras import scale_jpeg
+                small = await asyncio.to_thread(scale_jpeg, body, max_w)
+                self._snap_scaled = (body, max_w, small)
+                body = small
+        return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     async def h_mjpeg(self, req):
         resp = web.StreamResponse(headers={
@@ -789,6 +811,8 @@ class Hub:
             async for m in ws:
                 if m.type == WSMsgType.TEXT:
                     self.handle(c.cid, m.data)
+                elif m.type == WSMsgType.BINARY:
+                    self.on_binary(c.cid, m.data)  # rider frames, dog audio
                 elif m.type == WSMsgType.ERROR:
                     break
         finally:
@@ -800,7 +824,19 @@ class Hub:
             if c.cid == self.planner:
                 self._planner_gone()
             self.agent.gone(c.cid)
+            self.rider.gone(c.cid)
+            self.audio.gone(c.cid)
         return ws
+
+    def on_binary(self, cid: str, data: bytes) -> None:
+        """Client -> hub binary: `[n][tag][body]`. Tags "ai" / "ao" = dog audio, else rider frames / stills."""
+        if len(data) < 2:
+            return
+        n = data[0]
+        tag = bytes(data[1:1 + n]).decode("ascii", "replace")
+        if self.audio.on_binary(cid, tag, bytes(data[1 + n:])):
+            return
+        self.rider.on_binary(cid, data)
 
     async def _ws_sender(self, c: WsClient):
         try:
@@ -822,6 +858,8 @@ class Hub:
         except (ValueError, AttributeError):
             return
         s = self.safety
+        if self.rider.handle(cid, t, m) or self.audio.handle(cid, t, m):
+            return
         if self.agent.handle(cid, t, m):
             return
         if cid != self.planner and (self._handle_phone(cid, t, m) or self._handle_map(cid, t, m)
@@ -851,6 +889,7 @@ class Hub:
                 c.push(json.dumps({"t": "hello_ack", **ack}))
                 if self.dimos_last is not None and self.planner and cid != self.planner:
                     c.push(json.dumps(self.dimos_last))
+            self.rider.on_hello(cid, ack["role"], m)
         elif t == "take_control":
             s.take_control(cid)
         elif t == "release_control":
@@ -1281,6 +1320,8 @@ class Hub:
                       web.get("/maps", self.h_maps), web.get("/map/cloud", self.h_map_cloud),
                       web.get("/dimos", self.h_dimos), web.post("/agent/drain", self.h_agent_drain), web.post("/audio", self.h_audio)])
         a.add_routes(self.cameras.routes())
+        a.add_routes(self.rider.routes())
+        a.add_routes(self.audio.routes())
         a.add_routes(self.reports.routes())
         self.memory.routes(a)
         # Mac cockpit (go2cockpit lane): GET / -> web/index.html, assets under /web/

@@ -7,6 +7,11 @@
 - Tagged places {name, x, y, yaw, frame}: in M when localized, persisted next to the saved map
   (`maps/<name>.places.json`); session-only without a saved map.
 - memory_query: text embedding -> top-k cosine over the frame embeddings, places whose name matches first.
+- Sources (12-12): the dog camera (no `src`), the rider phone's cameras (`src` "rider-back" / "rider-front", same
+  sampling per source, pose = the dog's pose at that frame, front yaw + pi, `mount` in the record), and Watch camera
+  events (`src` "watch:<camera id>", `fixed` true, the event snapshot with `label` / `desc`; pose = the CAMERA's
+  pose (meta pose_M) when calibrated, else none; `ground` = the event's ground point when known; no coverage).
+  Hits carry src / camera / fixed / label / desc / ground so the agent can say which camera saw it.
 
 Every disk, image, embedding and ray-cast job runs on ONE worker thread (`self.pool`): the asyncio loop only checks
 pose/time, snapshots the pose and submits. The worker owns all mutable store state, so no locks beyond that.
@@ -86,6 +91,22 @@ def rank(text: str, places: list[dict], ids: list[int], emb: np.ndarray | None, 
         top = [i for i in top if np.isfinite(cos[i])]
         out += [("frame", int(i), float(cos[i])) for i in top]
     return out[:k]
+
+
+def _flt(m) -> dict | None:
+    """since / until (epoch s) / src ("dog", "rider", "rider-back", "watch", "watch:<id>") from a memory_query message
+    or /memory/frames query; None when none is given."""
+    out = {}
+    for k in ("since", "until"):
+        try:
+            v = m.get(k)
+            if v is not None and v != "":
+                out[k] = float(v)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(m.get("src"), str) and m.get("src"):
+        out["src"] = m["src"][:64]
+    return out or None
 
 
 # embedder ------------------------------------------------------------------------------------------------
@@ -299,6 +320,7 @@ class Memory:
         self._plock = threading.Lock()
         self.skipped = 0
         self.last: tuple[float, float, float, float] | None = None  # (mono t, x, y, yaw) of the last stored frame
+        self._last_src: dict[str, tuple] = {}  # the same per extra source (rider-back, rider-front)
         self.store = Store(self.root, SESSION, cap)
         self._submit(lambda: self.store.open(wipe=True))  # an earlier run's session frames: stale odom
         if self.embedder is not None:
@@ -358,12 +380,13 @@ class Memory:
         except (TypeError, ValueError):
             return False
 
-    def want(self, now: float, pose: dict, moving: bool) -> bool:
+    def want(self, now: float, pose: dict, moving: bool, last=...) -> bool:
         """Store this frame? At most ~1 Hz; only while moving or after moving/turning since the last frame;
-        a turn > 15 deg stores sooner (0.3 s)."""
-        if self.last is None:
+        a turn > 15 deg stores sooner (0.3 s). last: that source's last stored frame (default the dog camera's)."""
+        last = self.last if last is ... else last
+        if last is None:
             return True
-        t, x, y, yaw = self.last
+        t, x, y, yaw = last
         dt = now - t
         turned = abs(math.remainder(pose["yaw"] - yaw, 2 * math.pi))
         moved = math.hypot(pose["x"] - x, pose["y"] - y)
@@ -371,20 +394,59 @@ class Memory:
             return True
         return dt >= STORE_EVERY_S and (moving or moved > MOVE_M or turned > math.radians(5))
 
-    def on_video(self, jpeg: bytes) -> None:
-        """Called on the loop for every camera JPEG; stores ~1 Hz while the dog moves."""
+    def on_video(self, jpeg: bytes, src: str | None = None, yaw_off: float = 0.0, mount: dict | None = None) -> None:
+        """Called on the loop for every camera JPEG of a camera on the dog; stores ~1 Hz per source while the dog
+        moves. src None = the dog's own camera; "rider-back" / "rider-front" = the rider phone (yaw_off: the camera
+        faces that much off the dog's heading, pi for the backward-looking front camera)."""
         now = time.monotonic()
-        if self.last is not None and now - self.last[0] < 0.3:
+        last = self.last if src is None else self._last_src.get(src)
+        if last is not None and now - last[0] < 0.3:
             return
         pose = self._pose_now()
-        if pose is None or not self.want(now, pose, self._moving()):
+        if pose is None or not self.want(now, pose, self._moving(), last):
             return
         if self.pending > MAX_PENDING:
             self.skipped += 1
             return
-        self.last = (now, pose["x"], pose["y"], pose["yaw"])
-        snap = self._snapshot(pose)
+        entry = (now, pose["x"], pose["y"], pose["yaw"])
+        if src is None:
+            self.last = entry
+        else:
+            self._last_src[src] = entry
+        p = dict(pose, yaw=math.remainder(pose["yaw"] + yaw_off, 2 * math.pi)) if yaw_off else pose
+        snap = self._snapshot(p)
+        if src:
+            snap["src"] = src
+        if mount:
+            snap["mount"] = mount
         self._submit(lambda: self._store_frame(jpeg, snap))
+
+    async def add_fixed(self, jpeg: bytes, cam: dict, ev: dict) -> int | None:
+        """A fixed (Watch) camera event into memory: searchable like any frame. Pose = the camera's own pose
+        (meta.pose_M, M frame) when calibrated, else none. ev: the relayed camera_event."""
+        meta = cam.get("meta") if isinstance(cam.get("meta"), dict) else {}
+        pm = meta.get("pose_M") if isinstance(meta.get("pose_M"), dict) else None
+        rec = {"t": round(float(ev.get("ts") or time.time()), 3), "x": None, "y": None, "yaw": None,
+               "sess": self.session, "mx": None, "my": None, "myaw": None, "src": f"watch:{cam.get('id')}",
+               "camera": cam.get("name") or cam.get("id"), "fixed": True,
+               "label": ev.get("label"), "desc": ev.get("description"), "event": ev.get("id"),
+               "_ground_m": 0.0, "_map": None}
+        try:
+            if pm is not None and cam.get("calibrated"):
+                rec["mx"], rec["my"], rec["myaw"] = float(pm["x"]), float(pm["y"]), float(pm.get("yaw") or 0.0)
+                a = self.hub.map.m_from_odom
+                if a is not None:
+                    rec["x"], rec["y"], rec["yaw"] = (round(v, 4) for v in _odom_pose(a, rec["mx"], rec["my"], rec["myaw"]))
+            g = ev.get("ground")
+            if isinstance(g, dict) and g.get("x") is not None:
+                rec["ground"] = {"x": float(g["x"]), "y": float(g["y"]), "frame": g.get("frame") or "M"}
+        except (TypeError, ValueError, KeyError):
+            pass
+        if self.pending > MAX_PENDING + 2:
+            self.skipped += 1
+            return None
+        r = await self._run(lambda: self._store_frame(jpeg, rec))
+        return None if r is None else r["id"]
 
     def _snapshot(self, pose) -> dict:
         a = self.hub.map.m_from_odom
@@ -472,25 +534,70 @@ class Memory:
             self.last_flush = time.monotonic()
         return out
 
-    def _hit(self, kind, obj, score) -> dict:
+    def _hit(self, kind, obj, score, rec=None) -> dict:
         st = self.store
         if kind == "place":
             r, fid = obj, obj.get("frame")
         else:
-            r = st.recs[obj]
+            r = rec if rec is not None else st.recs[obj]
             fid = r["id"]
         h = {"frame": fid, **self._xy(r), "score": round(score, 4), "t": r.get("t"), "mx": r.get("mx"),
              "my": r.get("my")}
         if kind == "place":
             h["place"] = r["name"]
+        else:  # which camera saw it
+            h["src"] = r.get("src") or "dog"
+            for k in ("camera", "fixed", "label", "desc", "mount"):
+                if r.get(k) is not None:
+                    h[k] = r[k]
+            g = r.get("ground")
+            if isinstance(g, dict):  # a fixed camera's event: where the THING was (M), in odom when aligned
+                a = self.hub.map.m_from_odom
+                if g.get("frame") == "M" and a is not None:
+                    gx, gy, _ = _odom_pose(a, g["x"], g["y"], 0.0)
+                    h["ground"] = {"x": round(gx, 3), "y": round(gy, 3), "frame": "odom"}
+                else:
+                    h["ground"] = g
         return h
 
-    def _query(self, text: str, k: int) -> list[dict]:
+    @staticmethod
+    def _keep(r: dict, flt: dict | None) -> bool:
+        """Time / source filter of memory_query and /memory/frames (go2harness 12-12: the agent's timeline)."""
+        if r.get("kind", "camera") != "camera":
+            return False
+        if not flt:
+            return True
+        t = r.get("t") or 0.0
+        if flt.get("since") is not None and t < flt["since"]:
+            return False
+        if flt.get("until") is not None and t > flt["until"]:
+            return False
+        src = flt.get("src")
+        if src:
+            rs = r.get("src") or "dog"
+            if not (rs == src or rs.startswith(src)):  # "watch" matches every watch:<id>, "rider" both rider cams
+                return False
+        return True
+
+    def _query(self, text: str, k: int, flt: dict | None = None) -> list[dict]:
         st = self.store
         q = self.embedder.text(text) if (self.embedder and st.emb is not None) else None
-        skip = np.array([r.get("kind", "camera") != "camera" for r in st.recs], bool)
-        return [self._hit(*h) for h in rank(text, st.places, [r["id"] for r in st.recs], st.emb, q, k,
-                                            skip if skip.any() else None)]
+        skip = np.array([not self._keep(r, flt) for r in st.recs], bool)
+        return [self._hit(*h) for h in rank(text, [] if flt else st.places, [r["id"] for r in st.recs], st.emb, q,
+                                            k, skip if skip.any() else None)]
+
+    def frames_out(self, flt: dict | None, limit: int = 200) -> list[dict]:
+        """Frame records (newest first) for GET /memory/frames: no image, no embedding."""
+        out = []
+        for r in reversed(list(self.store.recs)):
+            if not self._keep(r, flt):
+                continue
+            h = self._hit("frame", None, 0.0, rec=r)
+            h.pop("score", None)
+            out.append(h)
+            if len(out) >= limit:
+                break
+        return out
 
     def _tag(self, name: str, pose: dict, jpeg: bytes | None, snap: dict) -> dict:
         st = self.store
@@ -595,7 +702,7 @@ class Memory:
                 k = max(1, min(50, int(m.get("k", 8))))
             except (TypeError, ValueError):
                 k = 8
-            self._spawn(self._query_task(cid, text, k, m.get("id")))
+            self._spawn(self._query_task(cid, text, k, m.get("id"), _flt(m)))
         elif t == "tag_place":
             name = str(m.get("name") or "").strip()[:48]
             self._spawn(self._tag_task(cid, name))
@@ -611,10 +718,10 @@ class Memory:
         self.hub._bg_tasks.add(task)
         task.add_done_callback(self.hub._bg_tasks.discard)
 
-    async def _query_task(self, cid, text, k, qid) -> None:
+    async def _query_task(self, cid, text, k, qid, flt=None) -> None:
         reason = None
         try:
-            hits = await self._run(lambda: self._query(text, k)) if text else []
+            hits = await self._run(lambda: self._query(text, k, flt)) if text else []
             if not text:
                 reason = "empty text"
             elif self.store.emb is None or not self.embedder or self.embedder.status != "ready":
@@ -680,6 +787,14 @@ class Memory:
                 data = await asyncio.to_thread(scale)
             return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
+        async def h_frames(req):
+            try:
+                limit = max(1, min(1000, int(req.query.get("limit", 200))))
+            except ValueError:
+                limit = 200
+            flt = _flt(req.query) or {}
+            return web.json_response({"frames": await self._run(lambda: self.frames_out(flt, limit))})
+
         async def h_places(req):
             return web.json_response(self.places_out())
 
@@ -709,4 +824,5 @@ class Memory:
             return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
         app.add_routes([web.get("/memory/frame/{fid}.jpg", h_frame), web.get("/memory/places", h_places),
+                        web.get("/memory/frames", h_frames),
                         web.get("/memory/coverage", h_coverage), web.get("/camera/latest.jpg", h_latest)])

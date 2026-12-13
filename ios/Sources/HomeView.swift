@@ -78,6 +78,8 @@ struct HomeView: View {
                     ModeTile(icon: "figure.dance", title: "Actions", detail: actionsDetail, tone: .neutral) { ui.go(.actions) }
                     ModeTile(icon: "magnifyingglass", title: "Inspect", detail: "Camera and zoom", tone: .neutral) { ui.go(.inspect) }
                 }
+                ModeTile(icon: "iphone.rear.camera", title: "Rider", detail: "This phone on the dog: camera, mic, speaker",
+                         tone: .neutral, wide: true) { ui.go(.rider) }
             }
         }
     }

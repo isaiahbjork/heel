@@ -1,11 +1,18 @@
 name: Heel
 options:
   bundleIdPrefix: com.example
+packages:
+  FluidAudio:  # Kokoro-82M on-device voice for Rider mode
+    url: https://github.com/FluidInference/FluidAudio
+    exactVersion: 0.18.3
 targets:
   Heel:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
+    dependencies:
+      - package: FluidAudio
+        product: FluidAudio
     sources:
       - path: Sources
       # Go2 3D model (copied from go2hub/web/models/go2: per-body OBJ + go2.mtl + rig.json), folder ref
@@ -29,7 +36,9 @@ targets:
         # Plain HTTP/WS to the hub on the Mac (LAN IP or .local). Never NSAllowsArbitraryLoads.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        NSCameraUsageDescription: "Go2 uses the camera and LiDAR to place the dog's map in AR and to see the tag on its back."
+        NSCameraUsageDescription: "Go2 uses the camera and LiDAR to place the dog's map in AR and to see the tag on its back, and in Rider mode streams the camera to your hub."
+        NSMicrophoneUsageDescription: "Go2 uses the microphone to talk through the dog's speaker, and in Rider mode to hear what people near the dog say."
+        NSSpeechRecognitionUsageDescription: "In Rider mode speech is turned into text on this phone and sent to your hub."
         NSLocalNetworkUsageDescription: "Go2 finds the hub on your Mac over Wi-Fi and streams the dog's video, LiDAR and controls through it."
         NSBonjourServices:
           - _go2hub._tcp

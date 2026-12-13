@@ -25,3 +25,4 @@ ios/tests/.build/
 .env
 *.key
 *.p8
+ios/tests/h264/.out/

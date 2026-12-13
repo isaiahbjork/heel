@@ -105,7 +105,7 @@ struct Go2App: App {
 
 /// Screens. Home holds the mode tiles; each mode is a full screen with a back button.
 enum Screen: String, CaseIterable {
-    case home, drive, navigate, scan, actions, inspect, space, ask, watch
+    case home, drive, navigate, scan, actions, inspect, space, ask, watch, rider
 }
 
 /// UI state shared by every screen: which screen, the expanded status card, the command card, sheets.
@@ -198,6 +198,7 @@ struct Root: View {
         case .space: SpaceView()
         case .ask: AskView()
         case .watch: WatchView()
+        case .rider: RiderView()
         }
     }
 }

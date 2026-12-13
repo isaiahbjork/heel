@@ -68,6 +68,7 @@ class AgentHook:
         # disarmed, so nothing the agent sends after a cancel (in flight, or a hung process) can move the dog.
         self.armed = False
         self.goal_id: int | None = None  # the hub goal id of the agent's latest goal
+        self.tight_by_agent = False  # the agent turned Tight mode on in this task: off again at the task end
         self.task_id = None  # id of the armed task
         self.task_src = None  # cid that started the armed task (role watch may cancel only its own)
         self.task_chat: str | None = None  # its chat: a pilot's agent_task in THIS chat while armed = a follow-up
@@ -141,10 +142,44 @@ class AgentHook:
         if not keep_followups:
             self.followups.clear()
         hub = self.hub
+        if getattr(self, "tight_by_agent", False):
+            self.tight_by_agent = False
+            if hub.tight:
+                self._apply_tight(False, f"agent task end ({reason})")
         if self.goal_id is not None and self.goal_id == hub.goal_id and hub.safety.controller == hub.planner \
                 and hub.planner is not None:
             hub._relay_cancel(cid, f"agent {reason}")
         self.goal_id = None
+
+    def _agent_tight(self, cid, m) -> None:
+        """`{"t":"agent_tight", on, id}` (go2harness 12-12: the dog stopped at a 0.40 m gap until the user switched Tight
+        mode on by hand). Same effect as a pilot's Tight switch (hub brake 3 cm side / 0.15 m front, DimOS plans for a
+        0.36 m body, the dog's own avoidance off) but only during an armed agent task and never while a pilot holds
+        control. The hub turns it off again when the task ends if the agent turned it on.
+        -> agent_tight_result {id, ok, reason, tight}"""
+        hub, s = self.hub, self.hub.safety
+        rid, on = m.get("id"), bool(m.get("on"))
+
+        def res(ok, reason=None):
+            hub._push(cid, {"t": "agent_tight_result", "id": rid, "ok": ok, "reason": reason, "tight": hub.tight})
+        why = self._refuse()
+        if why is None and s.controller not in (None, cid, hub.planner):
+            why = f"{s.controller_name()} holds control"
+        if why:
+            return res(False, why)
+        if on != hub.tight:
+            self._apply_tight(on, "agent")
+            self.tight_by_agent = on
+        res(True)
+
+    def _apply_tight(self, on: bool, by: str) -> None:
+        hub = self.hub
+        from . import brake as _brake
+        hub.tight = on
+        _brake.set_tight(on)
+        if hub.safety.link:
+            hub.safety.send("AvoidSwitch", {"enable": not on})  # as a pilot's Tight switch: the dog's avoidance off
+        log.info("tight mode %s by %s", "on" if on else "off", by)
 
     def _refuse(self) -> str | None:
         s = self.hub.safety
@@ -201,6 +236,8 @@ class AgentHook:
                 self._store_frame(cid, m)
             elif t == "agent_action":
                 self._agent_action(cid, m)
+            elif t == "agent_tight":
+                self._agent_tight(cid, m)
             elif t == "clearance":
                 hub._push(cid, {"t": "clearance_result", "req": m.get("req"), **self.clearance()})
             return True  # everything else from the agent is dropped

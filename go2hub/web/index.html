@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Go2 cockpit</title>
-  <link rel="stylesheet" href="/web/tokens.css?v=2">
-  <link rel="stylesheet" href="/web/app.css?v=2">
-  <script type="importmap">{ "imports": { "three": "/web/vendor/three-0.186.0/three.module.js", "/web/lidar.js": "/web/lidar.js?v=2", "/web/go2model.js": "/web/go2model.js?v=2" } }</script>
+  <link rel="stylesheet" href="/web/tokens.css?v=3">
+  <link rel="stylesheet" href="/web/app.css?v=3">
+  <script type="importmap">{ "imports": { "three": "/web/vendor/three-0.186.0/three.module.js", "/web/lidar.js": "/web/lidar.js?v=3", "/web/go2model.js": "/web/go2model.js?v=3" } }</script>
   <script>
     // Theme before first paint: saved choice, else the system's.
     try { const t = localStorage.getItem("go2cockpit.theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
   </script>
-  <script type="module" src="/web/app.js?v=2"></script>
+  <script type="module" src="/web/app.js?v=3"></script>
 </head>
 <body>
   <header class="top">
@@ -33,6 +33,7 @@
     </div>
     <div class="top-actions">
       <button class="btn ghost" id="themeBtn" type="button">Light</button>
+      <button class="btn" id="watchBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="watchSheet">Watch<span class="count num" id="watchCount" hidden></span></button>
       <button class="btn primary" id="ctrlBtn" type="button" disabled>Take control</button>
     </div>
   </header>
@@ -56,29 +57,23 @@
   </div>
 
   <main class="grid">
-    <div class="video-col">
-    <section class="card video-card" aria-label="Live video">
+    <section class="card video-card" id="stage" aria-label="Main view">
       <img id="video" alt="Live front camera of the Go2">
       <div class="cam-boxes" id="camBoxes" aria-hidden="true"></div>
       <div class="empty" id="videoEmpty">Waiting for video</div>
-      <div class="seg sm cam-seg" id="camSeg" role="radiogroup" aria-label="Camera" hidden></div>
-      <span class="scrim-chip" id="videoChip">Front camera · live</span>
-    </section>
-    <section class="card rules-card" id="rulesCard" aria-label="Watch rules" hidden>
-      <div class="card-head">
-        <div>
-          <h2>Watch rules</h2>
-          <span class="caption secondary" id="rulesInfo">Standing orders for the fixed cameras</span>
-        </div>
+      <button class="stage-back" id="stageBack" type="button" hidden>Show on main view</button>
+      <span class="scrim-chip" id="videoChip">Dog camera · live</span>
+      <div class="audio-bar" id="audioBar" hidden>
+        <button class="btn sm" type="button" id="listenBtn" aria-pressed="false" title="Hear the dog's microphone">Listen</button>
+        <button class="btn sm" type="button" id="talkBtn" aria-pressed="false" title="Talk through the dog's speaker">Talk</button>
       </div>
-      <ul class="rules" id="rulesList"></ul>
-      <form class="rule-add" id="ruleForm">
-        <input id="ruleText" maxlength="500" autocomplete="off" aria-label="New rule"
-               placeholder="e.g. Nobody in the side yard today. If someone is, send the dog to photograph them.">
-        <button class="btn sm primary" id="ruleAddBtn" type="submit">Add</button>
-      </form>
+      <div class="rider-bar" id="riderBar" hidden>
+        <div class="seg sm scrim" id="lensSeg" role="radiogroup" aria-label="Rider lens"></div>
+        <div class="seg sm scrim" id="resSeg" role="radiogroup" aria-label="Rider stream resolution"></div>
+      </div>
     </section>
-    </div>
+
+    <section class="cam-strip" id="camStrip" aria-label="All cameras" hidden></section>
 
     <section class="card lidar-card" aria-label="LiDAR point cloud">
       <div class="card-head">
@@ -95,6 +90,7 @@
           </div>
           <button class="btn ghost sm" id="followBtn" type="button" aria-pressed="true">Following</button>
           <button class="btn ghost sm" id="resetBtn" type="button">Reset view</button>
+          <button class="btn ghost sm" id="lidarStageBtn" type="button" title="Show the LiDAR view on the main view">Enlarge</button>
         </div>
       </div>
       <div class="map-bar">
@@ -176,6 +172,32 @@
       </button>
     </div>
   </main>
+
+  <div class="sheet-scrim" id="sheetScrim" hidden></div>
+  <aside class="sheet" id="watchSheet" role="dialog" aria-modal="false" aria-labelledby="watchTitle" aria-hidden="true" inert>
+    <div class="sheet-head">
+      <div>
+        <h2 id="watchTitle">Watch</h2>
+        <span class="caption secondary" id="rulesInfo">Standing orders for the fixed cameras</span>
+      </div>
+      <button class="btn ghost sm" id="sheetClose" type="button">Close</button>
+    </div>
+    <div class="sheet-body">
+      <section aria-labelledby="rulesTitle">
+        <h3 class="section-title" id="rulesTitle">Rules</h3>
+        <ul class="rules" id="rulesList"></ul>
+        <form class="rule-add" id="ruleForm">
+          <input id="ruleText" maxlength="500" autocomplete="off" aria-label="New rule"
+                 placeholder="e.g. Nobody in the side yard today. If someone is, send the dog to photograph them.">
+          <button class="btn sm primary" id="ruleAddBtn" type="submit">Add</button>
+        </form>
+      </section>
+      <section aria-labelledby="reportsTitle">
+        <h3 class="section-title" id="reportsTitle">Reports</h3>
+        <ul class="reports" id="reportsList"></ul>
+      </section>
+    </div>
+  </aside>
 
   <dialog id="codeDlg">
     <form method="dialog" id="codeForm">

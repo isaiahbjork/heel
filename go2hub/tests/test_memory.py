@@ -386,3 +386,42 @@ def test_sim_tag_query_save_load(tmp_path, monkeypatch):
     assert o["sizes"] == (True, 100)  # stored as sent (no re-encode at <= 1280 px), ?w= downscales
     mid, status, rec, cov_same = o["map_frame"]  # an agent map image: stored + served, no coverage update
     assert isinstance(mid, int) and status == 200 and rec["kind"] == "map" and cov_same
+
+
+def test_rider_and_watch_frames_into_memory(tmp_path):
+    """Rider back/front frames (dog pose, front yaw + pi, src) and a calibrated Watch event (camera pose, ground,
+    label) land in the store, and hits say which camera saw them."""
+    import cv2
+
+    from go2hub.server import Hub
+
+    async def go():
+        hub = Hub(mode="sim", brake=False)
+        hub.memory = mem = Memory(hub, root=tmp_path / "mem")
+        hub.current_pose = lambda: ({"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.5}, True)
+        hub.link_ok = lambda: True
+        jpg = cv2.imencode(".jpg", np.full((1080, 1920, 3), 90, np.uint8))[1].tobytes()
+        mem.on_video(jpg, src="rider-back", mount={"facing": "forward"})
+        mem.on_video(jpg, src="rider-front", yaw_off=math.pi, mount={"facing": "backward"})
+        mem.on_video(jpg)  # the dog camera keeps its own sampling
+        cam = {"id": "watch-yard", "name": "side yard", "calibrated": True,
+               "meta": {"pose_M": {"x": 5.0, "y": -1.0, "yaw": 1.0}}}
+        ev = {"id": "e1", "ts": time.time(), "label": "cat", "description": "a grey cat by the gate",
+              "ground": {"x": 6.0, "y": 0.5, "frame": "M"}}
+        fid = await mem.add_fixed(jpg, cam, ev)
+        while mem.pending:
+            await asyncio.sleep(0.02)
+        recs = {r.get("src", "dog"): r for r in mem.store.recs}
+        assert set(recs) == {"dog", "rider-back", "rider-front", "watch:watch-yard"}
+        assert recs["rider-back"]["yaw"] == 0.5 and recs["rider-back"]["x"] == 1.0
+        assert abs(math.remainder(recs["rider-front"]["yaw"] - (0.5 + math.pi), 2 * math.pi)) < 1e-3
+        assert recs["rider-front"]["mount"] == {"facing": "backward"}
+        w = recs["watch:watch-yard"]
+        assert w["fixed"] and w["mx"] == 5.0 and w["label"] == "cat" and fid == w["id"]
+        idx = [r["id"] for r in mem.store.recs].index(fid)
+        h = mem._hit("frame", idx, 0.5)
+        assert h["src"] == "watch:watch-yard" and h["camera"] == "side yard" and h["fixed"] is True
+        assert h["desc"] == "a grey cat by the gate" and h["ground"]["x"] == 6.0
+        h2 = mem._hit("frame", [r.get("src") for r in mem.store.recs].index("rider-front"), 0.4)
+        assert h2["src"] == "rider-front"
+    asyncio.run(go())

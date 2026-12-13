@@ -91,12 +91,44 @@ extension View {
 struct CameraPanel: View {
     @Environment(HubClient.self) private var hub
     let id: String
+    /// Small copy (640 px, 10 fps) for picture-in-picture.
+    var pip = false
 
     var body: some View {
-        let feed = hub.cameraFeed(id)
         let cam = hub.camera(id)
+        if !pip, cam?.kind == "phone" {
+            h264Body(cam)  // rider phone: its own H.264, 30 fps, hardware decode
+        } else {
+            mjpegBody(cam)
+        }
+    }
+
+    private func h264Body(_ cam: ExternalCamera?) -> some View {
+        let feed = hub.h264Feed(id)
         let live = cam?.live == true
-        ZStack {
+        return ZStack {
+            Tok.bgScrim
+            H264View(feed: feed).opacity(feed.live ? (live ? 1 : 0.4) : 0)
+            if !live || !feed.live {
+                Text(!hub.isConnected ? "Not connected" : cam.map { $0.live ? "Waiting for \($0.title.lowercased())" : "\($0.title) not live" } ?? "Camera not on the hub")
+                    .font(TypeScale.caption)
+                    .foregroundStyle(Tok.textOnScrim.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                    .padding(DS.Space.s2)
+            }
+        }
+        .task(id: ObjectIdentifier(feed)) {
+            feed.hold()
+            while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+            feed.release()
+        }
+        .accessibilityLabel(cam.map { "\($0.title)\(live ? "" : ", not live")" } ?? "External camera")
+    }
+
+    private func mjpegBody(_ cam: ExternalCamera?) -> some View {
+        let feed = hub.cameraFeed(id, pip: pip)
+        let live = cam?.live == true
+        return ZStack {
             Tok.bgScrim
             if let img = feed.image {
                 Image(uiImage: img).resizable().aspectRatio(contentMode: .fit)
@@ -257,6 +289,80 @@ struct CameraRef: Identifiable, Hashable {
     let id: String
 }
 
+/// Rider phone forward camera, like the Camera app: pinch = zoom (0.5x ultrawide .. 15x; the phone picks the lens,
+/// crops its 4K capture up to 2x around the pinch point, then sensor zoom), drag while zoomed = pan, double tap =
+/// back to 1x. A pill at the top centre shows the factor while it changes.
+struct RiderPinchZoom: ViewModifier {
+    @Environment(HubClient.self) private var hub
+    let id: String
+    @State private var pinch: (z0: Double, x: Double, y: Double)?
+    @State private var pan0: CGPoint?
+    @State private var lastSent = Date.distantPast
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let cam = hub.camera(id), cam.isRiderBack {
+            content.overlay {
+                GeometryReader { g in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(MagnifyGesture()
+                            .onChanged { v in
+                                let p = pinch ?? {
+                                    let f = full(cam, g.size, v.startLocation)
+                                    return (cam.zoom ?? 1, f.x, f.y)
+                                }()
+                                pinch = p
+                                send(p.z0 * v.magnification, p.x, p.y, final: false)
+                            }
+                            .onEnded { v in
+                                if let p = pinch { send(p.z0 * v.magnification, p.x, p.y, final: true) }
+                                pinch = nil
+                            })
+                        .simultaneousGesture(DragGesture(minimumDistance: 8)
+                            .onChanged { v in
+                                let c = cam.crop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                                guard pinch == nil, c.width < 0.999 else { return }
+                                let start = pan0 ?? CGPoint(x: c.midX, y: c.midY)
+                                pan0 = start
+                                let r = fit(cam, g.size)
+                                send(cam.zoom ?? 1, start.x - v.translation.width / r.width * c.width,
+                                     start.y - v.translation.height / r.height * c.height, final: false)
+                            }
+                            .onEnded { _ in pan0 = nil })
+                        .simultaneousGesture(TapGesture(count: 2).onEnded { send(1, 0.5, 0.5, final: true) })
+                }
+            }
+        } else {
+            content
+        }
+    }
+
+    private func send(_ z: Double, _ x: Double, _ y: Double, final: Bool) {
+        let zz = min(15, max(0.5, z))
+        hub.showToast(String(format: "%.1fx", zz), icon: "plus.magnifyingglass", tone: .neutral, for: 1)
+        guard final || Date().timeIntervalSince(lastSent) > 0.1 else { return }
+        lastSent = Date()
+        hub.sendRiderZoom(zz, x: min(1, max(0, x)), y: min(1, max(0, y)))
+    }
+
+    /// Where the streamed image sits in the view (aspect fit).
+    private func fit(_ cam: ExternalCamera, _ size: CGSize) -> CGRect {
+        let hs = hub.h264Feed(id).size
+        let img = hs.width > 0 ? hs : (hub.cameraFeed(id).image?.size ?? CGSize(width: 16, height: 9))
+        let k = min(size.width / max(img.width, 1), size.height / max(img.height, 1))
+        let w = img.width * k, h = img.height * k
+        return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+    }
+
+    /// A point in the view -> the same point in the full camera frame (0..1), through the current crop.
+    private func full(_ cam: ExternalCamera, _ size: CGSize, _ p: CGPoint) -> CGPoint {
+        let r = fit(cam, size)
+        let u = min(1, max(0, (p.x - r.minX) / r.width)), v = min(1, max(0, (p.y - r.minY) / r.height))
+        let c = cam.crop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        return CGPoint(x: c.minX + u * c.width, y: c.minY + v * c.height)
+    }
+}
+
 /// One external camera full screen (from Home). Stop / Hold to kill stays at the bottom like every screen.
 struct CameraFullView: View {
     @Environment(HubClient.self) private var hub
@@ -268,23 +374,34 @@ struct CameraFullView: View {
         let live = cam?.live == true
         ZStack(alignment: .top) {
             Tok.bgScrim.ignoresSafeArea()
-            CameraPanel(id: id)
-            HStack(spacing: DS.Space.s2) {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Tok.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .glassPanel(Circle(), interactive: true)
-                        .frame(width: DS.Layout.touchTarget, height: DS.Layout.touchTarget)
-                        .contentShape(Rectangle())
+            CameraPanel(id: id).modifier(RiderPinchZoom(id: id))
+            ToastOverlay().padding(.top, DS.Layout.touchTarget + DS.Space.s2)
+            VStack(spacing: DS.Space.s2) {
+                HStack(spacing: DS.Space.s2) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Tok.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .glassPanel(Circle(), interactive: true)
+                            .frame(width: DS.Layout.touchTarget, height: DS.Layout.touchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close camera")
+                    ScrimChip(tone: live ? .success : .warning, text: live ? (cam?.title ?? "Camera") : "\(cam?.title ?? "Camera") · not live")
+                    Spacer(minLength: 0)
+                    let fps = cam?.kind == "phone" ? hub.h264Feed(id).fps : hub.cameraFeed(id).fps
+                    if live, fps > 0 { ScrimChip(dot: false, text: String(format: "%.0f fps", fps)) }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close camera")
-                ScrimChip(tone: live ? .success : .warning, text: live ? (cam?.title ?? "Camera") : "\(cam?.title ?? "Camera") · not live")
-                Spacer(minLength: 0)
-                let fps = hub.cameraFeed(id).fps
-                if live, fps > 0 { ScrimChip(dot: false, text: String(format: "%.0f fps", fps)) }
+                // rider controls: one centred row when it fits (landscape), else lens over audio (393 pt portrait)
+                if id.hasPrefix("rider-") {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: DS.Space.s2) { DogAudioButtons() }
+                        VStack(spacing: DS.Space.s2) { DogAudioButtons() }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
             }
             .padding(.horizontal, DS.Space.s4)
             .padding(.top, DS.Space.s1)

@@ -43,8 +43,9 @@ check(ev2?.id == "12" && ev2?.box == nil && ev2?.ground == nil && ev2?.snapshot 
 check(decode(CameraEvent.self, #"{"t":"camera_event","camera":"c"}"#) == nil, "event without id rejected")
 
 // Paths.
-check(CameraPaths.video("side-yard") == "/cameras/side-yard/video.mjpeg?max_w=1280&fps=10", "video path")
-check(CameraPaths.video("a/b c") == "/cameras/a%2Fb%20c/video.mjpeg?max_w=1280&fps=10", "id escaped as one segment")
+check(CameraPaths.video("side-yard") == "/cameras/side-yard/video.mjpeg", "video path: full size, every frame")
+check(CameraPaths.video("side-yard", pip: true) == "/cameras/side-yard/video.mjpeg?max_w=640&fps=10", "pip path")
+check(CameraPaths.video("a/b c") == "/cameras/a%2Fb%20c/video.mjpeg", "id escaped as one segment")
 check(CameraPaths.snapshot("side-yard") == "/cameras/side-yard/snapshot.jpg", "snapshot path")
 
 print(failed == 0 ? "ALL OK" : "\(failed) FAILED")

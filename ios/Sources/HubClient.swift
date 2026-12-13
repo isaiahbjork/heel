@@ -149,12 +149,17 @@ struct RobotState: Decodable, Equatable {
 
     /// External cameras (contract "External cameras (contract v1)": state.cameras); [] when none or on older hubs.
     var cameras: [ExternalCamera] = []
+    /// Dog audio (PROTOCOL.md "Dog audio (v1)"): the dog's mics / speakers (the rider phone now); [] when none.
+    var audioSources: [AudioDevice] = []
+    var audioSinks: [AudioDevice] = []
 
     init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
         pose = (try? c.decodeIfPresent(Pose.self, forKey: .pose)) ?? Pose()
         cameras = (try? c.decodeIfPresent(LossyList<ExternalCamera>.self, forKey: .cameras))?.items ?? []
+        audioSources = (try? c.decodeIfPresent(LossyList<AudioDevice>.self, forKey: .audio_sources))?.items ?? []
+        audioSinks = (try? c.decodeIfPresent(LossyList<AudioDevice>.self, forKey: .audio_sinks))?.items ?? []
         dimosProc = try? c.decodeIfPresent(DimosProc.self, forKey: .dimos_proc)
         map = try? c.decodeIfPresent(MapSummary.self, forKey: .map)
         phone = try? c.decodeIfPresent(PhoneSummary.self, forKey: .phone)
@@ -179,7 +184,7 @@ struct RobotState: Decodable, Equatable {
         }
         dimos = try? c.decodeIfPresent(DimosSummary.self, forKey: .dimos)
     }
-    enum K: String, CodingKey { case pose, mode, battery_pct, link, controller, estop, dog_link, avoid, tight, body_height, dimos, stop, fallen, fall, stance, dimos_proc, map, phone, joints, joints_age, rpy, cameras }
+    enum K: String, CodingKey { case pose, mode, battery_pct, link, controller, estop, dog_link, avoid, tight, body_height, dimos, stop, fallen, fall, stance, dimos_proc, map, phone, joints, joints_age, rpy, cameras, audio_sources, audio_sinks }
 }
 
 /// Planner status as DimOS sends it through the hub (contract: `{"t":"dimos", ...}`).
@@ -250,12 +255,14 @@ final class HubClient {
     let navMap = NavMap()
     /// Memory + agent (contract v1): agent state + feed, places, memory hits, coverage, frame photos.
     let agent = AgentStore()
+    let dogAudio = DogAudio()
     /// External camera detections (contract `camera_event`), newest last, at most 50. Not drawn yet.
     private(set) var cameraEvents: [CameraEvent] = []
     /// Bumped on every `report_ready` (a finished agent task's report, go2hub/reports.py).
     private(set) var reportsVersion = 0
     /// One MJPEG reader per external camera, created on first use; each streams only while a view holds it.
     @ObservationIgnored private var cameraFeeds: [String: CameraFeed] = [:]
+    @ObservationIgnored private var h264Feeds: [String: H264Feed] = [:]
     /// Extra handlers for message types this client doesn't know, keyed by `t` (other lanes, e.g. go2scan).
     /// Called on the main actor with the raw JSON.
     @ObservationIgnored var onMessage: [String: @MainActor (Data) -> Void] = [:]
@@ -322,8 +329,13 @@ final class HubClient {
     /// Sticks are live when touching them would drive: we hold control, or a touch takes it (R1).
     var sticksEnabled: Bool { canDrive || canTakeOver }
     /// Short notice over the Drive screen ("You took over. DimOS stopped."), cleared after ~2.5 s by the view.
-    private(set) var toast: (text: String, at: Date)?
-    func showToast(_ text: String) { toast = (text, Date()) }
+    /// Top-centre alert on Drive: what just happened (takeover, rule fired, report ready, link lost / back,
+    /// controller changed, zoom level). Fades after `dur` s; nothing there when idle.
+    @ObservationIgnored private var wasFresh = false
+    private(set) var toast: (text: String, at: Date, icon: String, tone: Tone, dur: Double)?
+    func showToast(_ text: String, icon: String = "hand.raised.fill", tone: Tone = .warning, for dur: Double = 2.5) {
+        toast = (text, Date(), icon, tone, dur)
+    }
     /// When a stick touch sent take_control; moves may go out for 1 s before the state shows us as controller.
     @ObservationIgnored private var takeoverAt: Date?
     private var takeoverPending: Bool {
@@ -350,6 +362,12 @@ final class HubClient {
                 guard let self else { return }
                 // Link lost: stop sending moves. The hub's 300 ms lease stops the dog.
                 if !self.linkFresh, self.moveTask != nil { self.stopMoveLoop() }
+                let fresh = self.linkFresh
+                if fresh != self.wasFresh, self.lastStateAt != nil {
+                    self.showToast(fresh ? "Link back" : "Link lost", icon: fresh ? "wifi" : "wifi.slash",
+                                   tone: fresh ? .success : .critical, for: fresh ? 2 : 4)
+                }
+                self.wasFresh = fresh
             }
         }
     }
@@ -370,6 +388,7 @@ final class HubClient {
     }
 
     func disconnect() {
+        dogAudio.stopAll()
         stopMoveLoop()
         pingTask?.cancel()
         pings.removeAll()
@@ -388,6 +407,8 @@ final class HubClient {
         mjpeg.stop()
         for f in cameraFeeds.values { f.shutdown() }
         cameraFeeds.removeAll()
+        for f in h264Feeds.values { f.shutdown() }
+        h264Feeds.removeAll()
         cameraEvents.removeAll()
         address = nil
         phase = .idle
@@ -493,6 +514,7 @@ final class HubClient {
             if let r = try? JSONDecoder().decode(R.self, from: d) {
                 reportsVersion += 1
                 if r.kind == "watch" { WatchNotify.reportReady(id: r.id, title: r.title, status: r.status) }
+                showToast("Report ready\(r.title.map { ": \($0)" } ?? "")", icon: "doc.text.image", tone: .success, for: 3)
             }
             onMessage[tag.t]?(d)
             return
@@ -514,11 +536,19 @@ final class HubClient {
             if st.goal != nil || ["offline", "idle", "arrived", "failed"].contains(st.status) { sentGoal = nil }
             return
         }
+        if tag.t == "audio_talk_result" {
+            struct R: Decodable { let ok: Bool; let on: Bool?; let reason: String? }
+            if let r = try? JSONDecoder().decode(R.self, from: d) { dogAudio.onTalkResult(ok: r.ok, on: r.on, reason: r.reason) }
+            return
+        }
         if tag.t == "camera_event" {
             if let e = try? JSONDecoder().decode(CameraEvent.self, from: d) {
                 cameraEvents.append(e)
                 if cameraEvents.count > 50 { cameraEvents.removeFirst(cameraEvents.count - 50) }
-                if e.rule != nil { WatchNotify.ruleFired(e) }
+                if e.rule != nil {
+                    WatchNotify.ruleFired(e)
+                    showToast("Watch: \(e.description ?? e.label ?? "rule fired")", icon: "eye.fill", tone: .warning, for: 4)
+                }
             }
             onMessage[tag.t]?(d)
             return
@@ -526,8 +556,14 @@ final class HubClient {
         if tag.t == "state", let s = try? JSONDecoder().decode(RobotState.self, from: d) {
             if s.dimos == nil, dimosStatus.status != "offline" { dimosStatus = DimosStatus(); sentGoal = nil }
             let wasFallen = state.fallen
+            let hadState = lastStateAt != nil, oldCtl = state.controller
             state = s
             lastStateAt = Date()
+            if hadState, s.controller != oldCtl {  // controller changed
+                let who = s.controller == clientName ? "You drive" : s.controller.map { "\($0) drives" } ?? "Nobody drives"
+                showToast(who, icon: s.controller == clientName ? "person.fill" : "person.fill.questionmark",
+                          tone: s.controller == clientName ? .success : .neutral, for: 2)
+            }
             agent.apply(state: d)
             if s.estop || s.stop || s.fallen || s.controller != clientName { stopMoveLoop() }
             if s.fallen && !wasFallen { fallAlarm() }
@@ -553,8 +589,21 @@ final class HubClient {
         }
     }
 
+    /// Rider mode: this phone rides on the dog and never shows the dog's video, so it stops pulling it.
+    var videoPaused = false {
+        didSet {
+            guard videoPaused != oldValue else { return }
+            if videoPaused {
+                videoRetry?.cancel(); videoRetry = nil
+                mjpeg.stop()
+            } else if address != nil {
+                startVideo()
+            }
+        }
+    }
+
     private func startVideo() {
-        guard let url = address?.url("http", "/video.mjpeg") else { return }
+        guard !videoPaused, let url = address?.url("http", "/video.mjpeg") else { return }
         mjpeg.start(url: url)
     }
 
@@ -564,10 +613,19 @@ final class HubClient {
 
     /// The reader for one external camera. It streams only while a view holds it (`.streamsCamera`), so the
     /// phone pulls a camera over WiFi only while it is on screen.
-    func cameraFeed(_ id: String) -> CameraFeed {
-        if let f = cameraFeeds[id] { return f }
-        let f = CameraFeed(id: id) { [weak self] in self?.address?.url("http", CameraPaths.video(id)) }
-        cameraFeeds[id] = f
+    /// A rider camera's H.264 (hub `/cameras/{id}/h264`), streamed while a view holds it.
+    func h264Feed(_ id: String) -> H264Feed {
+        if let f = h264Feeds[id] { return f }
+        let f = H264Feed(id: id) { [weak self] in self?.address?.url("ws", "/cameras/\(CameraPaths.seg(id))/h264") }
+        h264Feeds[id] = f
+        return f
+    }
+
+    func cameraFeed(_ id: String, pip: Bool = false) -> CameraFeed {
+        let key = pip ? "\(id)|pip" : id
+        if let f = cameraFeeds[key] { return f }
+        let f = CameraFeed(id: id) { [weak self] in self?.address?.url("http", CameraPaths.video(id, pip: pip)) }
+        cameraFeeds[key] = f
         return f
     }
 
@@ -681,6 +739,18 @@ final class HubClient {
     }
 
     func takeControl() { send(["t": "take_control"]) }
+
+    /// Dog audio: talk on / off, and the mic chunks (binary `[n][tag][body]`).
+    func sendAudioTalk(_ on: Bool) { send(["t": "audio_talk", "on": on]) }
+    /// Rider phone forward lens: wide / ultrawide / tele (pilot; the phone answers with its new lens in state).
+    func sendRiderLens(_ lens: String) { send(["t": "rider_lens", "lens": lens]) }
+    /// Rider phone forward camera zoom (sensor zoom, 1 = none); x, y = focus point (0..1 of the frame).
+    func sendRiderZoom(_ factor: Double, x: Double? = nil, y: Double? = nil) {
+        var m: [String: Any] = ["t": "rider_zoom", "factor": (factor * 100).rounded() / 100]
+        if let x, let y { m["x"] = x; m["y"] = y }
+        send(m, log: false)
+    }
+    func sendBinary(_ d: Data) { ws?.send(.data(d)) { _ in } }
 
     /// Give joystick control back (leaving Drive, app to background). The hub stops any move; controller -> null.
     /// Goals still work without control: a paired pilot's goal with no controller goes to DimOS.

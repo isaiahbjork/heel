@@ -34,9 +34,13 @@
 		<string>_go2hub._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Go2 uses the camera and LiDAR to place the dog's map in AR and to see the tag on its back.</string>
+	<string>Go2 uses the camera and LiDAR to place the dog's map in AR and to see the tag on its back, and in Rider mode streams the camera to your hub.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Go2 finds the hub on your Mac over Wi-Fi and streams the dog's video, LiDAR and controls through it.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Go2 uses the microphone to talk through the dog's speaker, and in Rider mode to hear what people near the dog say.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>In Rider mode speech is turned into text on this phone and sent to your hub.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

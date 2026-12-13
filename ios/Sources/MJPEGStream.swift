@@ -17,6 +17,7 @@ nonisolated final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecke
     private var buffer = Data()
     private var boundary = Data("--frame".utf8)
     private var decoding = false
+    private var pending: Data?  // newest frame that arrived while one was decoding
     private var partMode = false
     private var partLength: Int?
     private var frameTimes: [CFAbsoluteTime] = []
@@ -53,6 +54,7 @@ nonisolated final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecke
         session = nil
         buffer.removeAll(keepingCapacity: false)
         frameTimes.removeAll()
+        pending = nil
         partMode = false
     }
 
@@ -147,16 +149,27 @@ nonisolated final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecke
         frameTimes.append(now)
         frameTimes.removeAll { now - $0 > 2 }
         let fps = Double(frameTimes.count) / 2
-        // Drop frames while one is decoding: latency matters more than every frame.
-        guard !decoding else { return }
+        // One decode at a time; while it runs, keep only the NEWEST frame (older ones are dropped, never queued),
+        // so the picture is always the latest one the hub sent.
+        guard !decoding else { pending = jpeg; return }
+        decode(jpeg, fps)
+    }
+
+    private func decode(_ jpeg: Data, _ fps: Double) {
         decoding = true
         let onFrame = self.onFrame
         let q = queue
         Task.detached(priority: .userInitiated) { [weak self] in
             let img = UIImage(data: jpeg)?.preparingForDisplay()
-            q.addOperation { [weak self] in self?.decoding = false }
-            guard let img else { return }
-            await MainActor.run { onFrame(img, fps) }
+            if let img { await MainActor.run { onFrame(img, fps) } }
+            q.addOperation { [weak self] in
+                guard let self else { return }
+                self.decoding = false
+                if let next = self.pending {
+                    self.pending = nil
+                    self.decode(next, fps)
+                }
+            }
         }
     }
 

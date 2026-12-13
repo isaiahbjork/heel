@@ -50,9 +50,17 @@ rule lives in the hub.
   (`go2agent/`) gets tools for the map image, camera frames, memory search, look-around turns, go-to, small nudges,
   clearance and object localization, and runs search tasks ("find the orange ball") from a chat in the app. A
   "found" must cite a live camera frame; the position comes from LiDAR / ground-plane geometry, not from the model.
-  Long trips to targets that are not certain run in legs with a route check: a big detour or a route mostly over
-  unmapped floor stops for a look at the map first, and a near goal behind a recorded wall or fence is not sent.
-  After a sit the agent stands the dog with RiseSit (StandUp after lying down).
+  Trips get a route check: a big detour or a route mostly over unmapped floor stops for a look at the map first,
+  a trip pauses only where it runs into never-seen floor, and a near goal behind a recorded wall or fence is not
+  sent. After a sit the agent stands the dog with RiseSit (StandUp after lying down).
+- **Agent harness.** A search sweeps the perimeter first (walls, fences, the edge of the known map), then the
+  interior (`perimeter`). `gap_check` measures a narrow passage against the Go2's body and turns Tight mode on for
+  the task when it fits (`set_tight`); `face` squares the dog up to a thing before a photo; `timeline` lists what
+  the dog and the cameras saw. Spatial memory stores frames from every camera (dog, rider phone, Watch). No step,
+  viewpoint or model-call caps: a task runs until it is done or someone presses Stop; the live cost is shown, and a
+  cost cap is an optional env setting (`GO2AGENT_MAX_COST_USD`).
+- **30 fps, no caps.** Cameras pass every frame at full size by default; a client asks for a smaller or slower copy
+  only for thumbnails.
 - **3D Go2 model.** A rigged, decimated Unitree Go2 (MuJoCo Menagerie, BSD-3) stands in the LiDAR views of the
   cockpit (three.js, `go2hub/web/models/go2/`) and the app (SceneKit, `ios/Resources/Go2Model/`). The hub sends the
   12 joint angles and body roll / pitch / yaw in `state.joints` / `state.rpy`, so the model moves with the dog.
@@ -61,12 +69,23 @@ rule lives in the hub.
 - **Fixed cameras via [Watch](https://github.com/isaiahbjork/watch).** Watch (separate project) registers USB / RTSP
   / MJPEG cameras with the hub (`go2hub/cameras.py`; the hub can start Watch itself, `go2hub/watchproc.py`). The
   cockpit and the app show them next to the dog camera (picture tiles on Home, full-screen view, Drive source
-  menu), with detection boxes and event pins on the map. The agent can look through them too (`camera_view`,
+  menu), with detection boxes and event pins on the map. The cockpit (layout v2) shows every camera in a strip,
+  enlarges the LiDAR view on demand and opens Watch in a side sheet; one hub proxies a Watch that runs many
+  cameras. The agent can look through them too (`camera_view`,
   `camera_events`, `go2agent/extcams.py`).
 - **Rules.** Standing orders in plain words ("nobody should be in the yard today; if someone is, send the dog to
   photograph them"): Watch checks its cameras around the clock and, when a rule fires, notifies or sends the dog,
   which plans the trip under its normal rules and photographs the thing from 2-3 m. Rules are listed, switched
   on / off and added from the cockpit's rules card and the app's Watch screen (`/watch/*` proxied through the hub).
+- **Rider mode.** A second iPhone on the dog's back (Home > Rider) becomes extra sensors: its back (forward) and
+  front (backward) cameras stream upright in any mount orientation as hardware H.264 at 30 fps (1080p by default,
+  4K capture and 4K stills on request), with camera-app style zoom (pinch 0.5x-15x, pan, double tap for 1x) that
+  switches ultrawide / wide / tele and crops the 4K frame. It speaks with an on-device Kokoro-82M voice
+  (FluidAudio), and its microphone feeds the hub (`go2hub/rider.py`). The agent uses it for detail (`rider_photo`,
+  `rider_zoom`) and can `say` a line and read what it `heard`. App details: `ios/README.md`.
+- **Two-way dog audio.** Listen to the dog's mic and talk through its speaker from the app's Drive view and the
+  cockpit, like a security camera (`go2hub/dogaudio.py`; the rider phone is the first mic + speaker, and a hardware
+  one registers the same way).
 - **Reports + PDF.** Every finished agent task (Ask or Watch) leaves a report: trigger snapshot, result, the dog's
   photos, the timeline (`go2hub/reports.py`, `GET /reports`, `GET /reports/<id>.pdf` via headless Chrome). The
   app's Watch screen lists them with tap-to-zoom photos and Export PDF, and posts local notifications when a rule
@@ -88,6 +107,7 @@ flowchart LR
   end
   cams["USB / RTSP / MJPEG<br/>cameras"]
   phone["iPhone app (ios/)<br/>drive, navigate, scan, ask,<br/>cameras, rules, reports"]
+  rider["Rider iPhone on the dog<br/>(same app, Rider mode)<br/>H.264 cameras, mic, voice"]
   claude[("Anthropic API")]
 
   dog <-->|"video, LiDAR, state / sport commands"| hub
@@ -97,6 +117,7 @@ flowchart LR
   phone <-->|"HTTP + WS, Bonjour _go2hub._tcp"| hub
   cockpit <-->|"HTTP + WS"| hub
   cams --> watch
+  rider <-->|"WS role=rider: frames, mic / speaker"| hub
   watch <-->|"register cameras, events / WS role=watch: agent_task;<br/>/watch/* rules proxy"| hub
 ```
 
@@ -243,6 +264,8 @@ normal rules.
   Dimensional team.
 - Thank you to [Dimensional](https://github.com/dimensionalOS/dimos) for the Unitree Go2 Air grant that made this
   project possible.
+- [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache-2.0) and
+  [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) for the Rider mode voice.
 - [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) `unitree_go2` (Unitree Robotics,
   BSD-3-Clause) for the Go2 3D model.
 - [unitree_webrtc_connect](https://pypi.org/project/unitree_webrtc_connect/) for the Go2 WebRTC driver.

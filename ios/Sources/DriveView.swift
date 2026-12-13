@@ -5,8 +5,17 @@ import SwiftUI
 struct DriveView: View {
     @Environment(HubClient.self) private var hub
     @Environment(AppUI.self) private var ui
-    // GO2VIEW=lidar in the launch env opens on the LiDAR view (tests / screenshots).
-    @State private var lidarMain = ProcessInfo.processInfo.environment["GO2VIEW"] == "lidar"
+    /// View layout (the view button cycles it; kept across launches). GO2VIEW=lidar opens on the LiDAR view (tests).
+    @AppStorage("go2.driveLayout") private var layoutRaw =
+        ProcessInfo.processInfo.environment["GO2VIEW"] == "lidar" ? DriveLayout.lidarCam.rawValue : DriveLayout.camLidar.rawValue
+    /// Second camera for "camera + camera PiP" and split: "auto" = the rider's front (rear-facing) camera if any.
+    @AppStorage("go2.driveSecond") private var secondRaw = "auto"
+    private var layout: DriveLayout { DriveLayout(rawValue: layoutRaw) ?? .camLidar }
+    private var lidarMain: Bool { layout == .lidarCam }
+    private var second: String {
+        if secondRaw != "auto" { return secondRaw }
+        return hub.state.cameras.first { $0.kind == "phone" && $0.position == "front" }?.id ?? ""
+    }
     @State private var recenter = 0
     /// Video source for the video panel (main or picture-in-picture): "" = the dog camera, else an external
     /// camera id (contract "External cameras"). Kept across launches. GO2DRIVEVIDEO=<id> sets it (tests).
@@ -50,7 +59,7 @@ struct DriveView: View {
                     Group {
                         LatchBanners(compact: true)
                         HStack(spacing: DS.Space.s2) {
-                            DriverChip()
+                            DriverChip(quiet: true)  // "You drive" is gone: changes come as top-centre alerts
                             DimosChip()
                         }
                         HStack(spacing: DS.Space.s2) {
@@ -63,8 +72,12 @@ struct DriveView: View {
                 }
                 Spacer(minLength: 0)
                 VStack(alignment: .trailing, spacing: 0) {
-                    pip(width: pipW)
-                    CameraSourceMenu(selection: $videoSource)
+                    if layout != .split { pip(width: pipW) }
+                    HStack(spacing: DS.Space.s1) {
+                        viewButton
+                        CameraSourceMenu(selection: $videoSource)
+                    }
+                    DogAudioButtons().padding(.top, DS.Space.s1)
                 }
             }
             Spacer(minLength: DS.Space.s2)
@@ -94,31 +107,77 @@ struct DriveView: View {
     // MARK: media
 
     @ViewBuilder private var mainMedia: some View {
-        if lidarMain { lidarPanel(compact: false) } else { videoPanel }
+        switch layout {
+        case .lidarCam: lidarPanel(compact: false)
+        case .split:
+            HStack(spacing: 2) {
+                panel(videoSource).modifier(RiderPinchZoom(id: videoSource))
+                panel(second).modifier(RiderPinchZoom(id: second))
+            }
+        case .camLidar, .camCam: panel(videoSource).modifier(RiderPinchZoom(id: videoSource))
+        }
+    }
+
+    /// Cycles: camera + LiDAR PiP -> camera + second camera PiP -> split -> LiDAR + camera PiP.
+    private var viewButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: DS.Motion.base)) { layoutRaw = layout.next.rawValue }
+            hub.showToast(layout.label, icon: layout.icon, tone: .neutral, for: 1.2)
+        } label: {
+            Image(systemName: layout.icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Tok.textPrimary)
+                .frame(width: 32, height: 32)
+                .glassPanel(Circle(), interactive: true)
+                .frame(width: DS.Layout.touchTarget, height: DS.Layout.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("View: \(layout.label). Tap for the next layout")
+    }
+
+    /// Tap the PiP: it swaps with the main view.
+    private func swapPip() {
+        withAnimation(.easeInOut(duration: DS.Motion.base)) {
+            switch layout {
+            case .camLidar: layoutRaw = DriveLayout.lidarCam.rawValue
+            case .lidarCam: layoutRaw = DriveLayout.camLidar.rawValue
+            case .camCam:
+                let main = videoSource
+                videoSource = second
+                secondRaw = main
+            case .split: break
+            }
+        }
     }
 
     /// Picture-in-picture, top-right inside the safe area (clear of the Dynamic Island and the home indicator).
     private func pip(width: CGFloat) -> some View {
         Group {
-            if lidarMain { videoPanel } else { lidarPanel(compact: true) }
+            switch layout {
+            case .camLidar: lidarPanel(compact: true)
+            case .camCam: panel(second, pip: true)
+            case .lidarCam, .split: panel(videoSource, pip: true)
+            }
         }
         .frame(width: width, height: width * 0.62)
         .clipShape(RoundedRectangle(cornerRadius: DS.Radius.md, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: DS.Radius.md, style: .continuous)
             .strokeBorder(Tok.textOnScrim.opacity(0.35), lineWidth: 1))
         .contentShape(Rectangle())
-        .onTapGesture { withAnimation(.easeInOut(duration: DS.Motion.base)) { lidarMain.toggle() } }
-        .accessibilityLabel(lidarMain ? "\(videoName), tap to make it large" : "LiDAR, tap to make it large")
+        .onTapGesture { swapPip() }
+        .accessibilityLabel(layout == .camLidar ? "LiDAR, tap to make it large" : "\(pipName), tap to make it large")
         .accessibilityAddTraits(.isButton)
     }
 
-    private var videoName: String {
-        videoSource.isEmpty ? "Video" : (hub.camera(videoSource)?.title ?? "Camera")
+    private var pipName: String {
+        let id = layout == .camCam ? second : videoSource
+        return id.isEmpty ? "Dog camera" : (hub.camera(id)?.title ?? "Camera")
     }
 
-    /// The picked source: the dog camera, or an external camera (streams only while this panel is on screen).
-    @ViewBuilder private var videoPanel: some View {
-        if videoSource.isEmpty { dogVideoPanel } else { CameraPanel(id: videoSource) }
+    /// A source: "" = the dog camera, else an external camera (streams only while its panel is on screen).
+    @ViewBuilder private func panel(_ id: String, pip: Bool = false) -> some View {
+        if id.isEmpty { dogVideoPanel } else { CameraPanel(id: id, pip: pip) }
     }
 
     private var dogVideoPanel: some View {
@@ -185,6 +244,33 @@ struct DriveView: View {
         case ..<63: return "battery.50percent"
         case ..<88: return "battery.75percent"
         default: return "battery.100percent"
+        }
+    }
+}
+
+/// Drive view layouts. The dog camera and the rider's back camera face forward; the rider's front
+/// camera looks backward, so it is the default second camera.
+enum DriveLayout: String, CaseIterable {
+    case camLidar, camCam, split, lidarCam
+
+    var next: DriveLayout {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+    var icon: String {
+        switch self {
+        case .camLidar: "cube.transparent"
+        case .camCam: "pip"
+        case .split: "rectangle.split.2x1"
+        case .lidarCam: "video"
+        }
+    }
+    var label: String {
+        switch self {
+        case .camLidar: "Camera + LiDAR"
+        case .camCam: "Camera + rear camera"
+        case .split: "Split: two cameras"
+        case .lidarCam: "LiDAR + camera"
         }
     }
 }

@@ -55,8 +55,8 @@ def test_patio_case_detour_through_unseen_floor_is_suspect():
     assert rc["legs"][0]["why"] in ("unknown edge", "max") and rc["legs"][0]["along_m"] <= 4.1
 
 
-# sim: a long go_to to a target that is not sure pauses at each leg ---------------------------------------------
-def test_long_go_to_runs_in_legs_and_continues_without_using_viewpoints():
+# sim: a long go_to over floor the LiDAR has seen drives through (go2harness 12-12: legs only at never-seen floor) ---
+def test_long_go_to_over_known_floor_drives_through():
     st = {"res": []}
 
     def script(i, messages, kw):
@@ -71,12 +71,7 @@ def test_long_go_to_runs_in_legs_and_continues_without_using_viewpoints():
         try:
             await r.pilot.send(t="agent_task", text="go over there", id="L1")
             assert await until(lambda: r.pilot.events("done") or r.pilot.events("failed"), 120), r.pilot.events()
-            assert "leg reached" in st["res"][0], st["res"]
-            first = json.loads(st["res"][0].split("\n")[0])
-            assert 1.4 <= first["pose"]["x"] <= 4.6 and first["remaining_m"] > 1.0, first
-            assert any('"result": "arrived"' in x for x in st["res"]), st["res"]
-            vps = r.pilot.events("viewpoints")[-1]["viewpoints"]
-            assert sum(1 for v in vps if v.get("leg")) >= 1 and sum(1 for v in vps if not v.get("leg")) == 1, vps
+            assert '"result": "arrived"' in st["res"][0], st["res"]  # one go_to, no pause per 4 m
             x, _, _ = r.dog()
             assert x > 5.8, x
         finally:

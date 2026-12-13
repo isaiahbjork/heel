@@ -49,6 +49,7 @@ function connect() {
       lidar.setGroundZ(groundZ(m)); lidar.setMapAlign(m.map ? m.map.T_M_odom : null); onFallEdge(); onCameras(m.cameras); render();
     }
     else if (m.t === "camera_event") onCameraEvent(m);
+    else if (m.t === "audio_talk_result") onTalkResult(m);
     else if (m.t === "dimos") onDimos(m);
     else if (m.t === "hello_ack") onAck(m);
     else if (m.t === "pong") {
@@ -530,39 +531,110 @@ setInterval(() => mapPoll(false), 500);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) mapPoll(false); });
 syncLayerSeg();
 
-// ---------------------------------------------------------------- video
+// ---------------------------------------------------------------- video: main view + a live tile for every camera
 const img = $("video");
-// external cameras: CAM.sel = null (the dog's camera) or a camera id from state.cameras
-const CAM = { list: [], sel: null, events: [], key: "go2.cockpit.camera" };
+// CAM.sel = null (the dog's camera) or a camera id from state.cameras; CAM.lidar = LiDAR view on the main view.
+const CAM = { list: [], sel: null, lidar: false, events: [], key: "go2.cockpit.camera", noLens: false, noRes: false };
 try { CAM.sel = localStorage.getItem(CAM.key) || null; } catch (e) {}
 { const q = new URLSearchParams(location.search).get("cam"); if (q !== null) CAM.sel = q || null; } // ?cam=<id> links
-const CAM_BOX_MS = 8000, CAM_PINS = 8;
+const CAM_BOX_MS = 8000, CAM_PINS = 8, THUMB_MS = 1000, THUMB_W = 480;
+const LENSES = [["ultrawide", "0.5x"], ["wide", "1x"], ["tele", "3x"]];
+const RES = [["720p", "720p"], ["1080p", "1080p"], ["1440p", "1440p"], ["4k", "4K"]];
 function camById(id) { return CAM.list.find((c) => c.id === id) || null; }
 function startVideo() {
-  img.src = CAM.sel && camById(CAM.sel) ? `/cameras/${encodeURIComponent(CAM.sel)}/video.mjpeg?max_w=1280&fps=10&t=${Date.now()}`
+  // only the camera on the main view streams at full rate; tiles poll a small snapshot
+  img.src = CAM.sel && camById(CAM.sel) ? `/cameras/${encodeURIComponent(CAM.sel)}/video.mjpeg?t=${Date.now()}`
     : `/video.mjpeg?t=${Date.now()}`;
   img.alt = CAM.sel ? `Live view of ${camById(CAM.sel)?.name || "camera"}` : "Live front camera of the Go2";
   drawCamBoxes();
 }
 function selectCam(id) {
+  const changed = id !== CAM.sel;
   CAM.sel = id;
   try { id ? localStorage.setItem(CAM.key, id) : localStorage.removeItem(CAM.key); } catch (e) {}
-  syncCamSeg(); startVideo(); render();
+  setLidarStaged(false);
+  if (changed) startVideo();
+  syncStrip(); syncRider(); render();
 }
-function syncCamSeg() {
-  const seg = $("camSeg");
-  seg.hidden = CAM.list.length === 0;
-  const want = [["", "Dog"], ...CAM.list.map((c) => [c.id, c.name])];
-  if (seg.dataset.ids !== want.map((w) => w[0] + "\u0001" + w[1]).join("|")) {
-    seg.dataset.ids = want.map((w) => w[0] + "\u0001" + w[1]).join("|");
-    seg.replaceChildren(...want.map(([id, name]) => {
-      const b = document.createElement("button");
-      b.type = "button"; b.setAttribute("role", "radio"); b.dataset.cam = id; b.textContent = name;
-      b.onclick = () => selectCam(id || null);
-      return b;
-    }));
-  }
-  seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String((b.dataset.cam || null) === CAM.sel)));
+function setLidarStaged(on) {
+  CAM.lidar = on;
+  document.querySelector(".grid").classList.toggle("lidar-staged", on);
+  $("lidarStageBtn").textContent = on ? "Back to side" : "Enlarge";
+  $("lidarStageBtn").title = on ? "Put the camera back on the main view" : "Show the LiDAR view on the main view";
+  $("stageBack").hidden = !on;
+  syncRider();
+}
+$("lidarStageBtn").onclick = () => setLidarStaged(!CAM.lidar);
+$("stageBack").onclick = () => setLidarStaged(false);
+function dogLive() {
+  const st = S.state, h = S.health;
+  const fps = h ? h.fps_video : st && st.dog_link ? st.dog_link.video_fps : null;
+  return !!(st && st.link) && (fps == null || fps > 0);
+}
+// rider v1.2: rider-<name>-back looks forward (lens switchable), rider-<name>-front looks backward
+function riderPos(c) { return c && c.kind === "phone" ? (c.meta && c.meta.position) || (/-front$/.test(c.id) ? "front" : "back") : null; }
+function sources() {
+  return [{ id: null, name: "Dog", kind: "dog", live: dogLive() },
+    ...CAM.list.map((c) => ({ id: c.id, name: c.name || c.id, kind: c.kind, pos: riderPos(c), live: !!c.live }))];
+}
+
+// Tiles: one per source that is not in the camera card. Each pulls snapshot.jpg (scaled to 480 px wide) once a
+// second, one request at a time: MJPEG per tile would hold a connection each and starve the browser's 6 per host.
+const TILES = new Map(); // key -> {el, img, empty, dead, url, blob}
+function tileKey(id) { return id === null ? "\u0000dog" : id; }
+function thumbUrl(id) { return id === null ? `/snapshot.jpg?max_w=${THUMB_W}` : `/cameras/${encodeURIComponent(id)}/snapshot.jpg?max_w=${THUMB_W}`; }
+async function pumpTile(t) {
+  if (t.dead) return;
+  if (document.hidden) { setTimeout(() => pumpTile(t), THUMB_MS); return; }
+  let ok = false;
+  try {
+    const r = await fetch(`${t.url}${t.url.includes("?") ? "&" : "?"}t=${Date.now()}`, { cache: "no-store" });
+    if (r.ok) {
+      const b = await r.blob();
+      if (t.dead) return;
+      const u = URL.createObjectURL(b);
+      t.img.onload = () => { if (t.blob && t.blob !== u) URL.revokeObjectURL(t.blob); t.blob = u; };
+      t.img.src = u; ok = true;
+    }
+  } catch (e) { /* keep the last frame */ }
+  t.empty.hidden = ok || !!t.blob;
+  setTimeout(() => pumpTile(t), ok ? THUMB_MS : 2 * THUMB_MS);
+}
+function makeTile(s) {
+  const el = document.createElement("button");
+  el.type = "button"; el.className = "tile";
+  const im = document.createElement("img"); im.alt = "";
+  const empty = document.createElement("span"); empty.className = "tile-empty"; empty.textContent = "No frame yet";
+  const label = document.createElement("span"); label.className = "tile-label";
+  const dot = document.createElement("i"); dot.className = "dot";
+  const name = document.createElement("span");
+  label.append(dot, name);
+  const kind = document.createElement("span"); kind.className = "tile-kind";
+  el.append(im, empty, label, kind);
+  el.onclick = () => selectCam(s.id);
+  const t = { el, img: im, empty, name, kind, dead: false, url: thumbUrl(s.id), blob: null };
+  pumpTile(t);
+  return t;
+}
+function syncStrip() {
+  const strip = $("camStrip");
+  const want = sources().filter((s) => s.id !== (CAM.sel && camById(CAM.sel) ? CAM.sel : null));
+  const keys = new Set(want.map((s) => tileKey(s.id)));
+  for (const [k, t] of TILES) if (!keys.has(k)) { t.dead = true; if (t.blob) URL.revokeObjectURL(t.blob); t.el.remove(); TILES.delete(k); }
+  want.forEach((s) => {
+    let t = TILES.get(tileKey(s.id));
+    if (!t) { t = makeTile(s); TILES.set(tileKey(s.id), t); }
+    t.el.dataset.live = String(s.live);
+    t.name.textContent = s.name;
+    const kind = s.kind !== "phone" ? "" : s.pos === "front" ? "Rider · rear view" : "Rider · front view";
+    t.kind.textContent = kind; t.kind.hidden = !kind;
+    t.el.title = `${s.name}: ${s.live ? "live" : "no signal"}. Click to show on the main view.`;
+    t.el.setAttribute("aria-label", `${s.name}, ${s.live ? "live" : "no signal"}. Show on the main view`);
+  });
+  // keep the order of sources(): dog first, then the hub's camera order
+  const order = want.map((s) => TILES.get(tileKey(s.id)).el);
+  if (order.some((el, i) => strip.children[i] !== el)) strip.replaceChildren(...order);
+  strip.hidden = order.length === 0;
 }
 function onCameras(list) {
   const next = Array.isArray(list) ? list : [];
@@ -570,8 +642,57 @@ function onCameras(list) {
   CAM.list = next;
   const has = !!(CAM.sel && camById(CAM.sel));
   if (had !== has) startVideo(); // the selected camera went away (dog view) or came (back)
-  syncCamSeg();
+  syncStrip(); syncRider();
 }
+
+// Rider phone on the main view: lens + top stream step (PROTOCOL.md "Rider phone v1.1": POST /rider/stream {resolution, lens?})
+function riderFor(camId) { return ((S.state && S.state.riders) || []).find((r) => (r.cameras || []).includes(camId)) || null; }
+function segButtons(seg, opts, cur, onPick) {
+  const sig = opts.map((o) => o[0]).join("|");
+  if (seg.dataset.sig !== sig) {
+    seg.dataset.sig = sig;
+    seg.replaceChildren(...opts.map(([v, label]) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.setAttribute("role", "radio"); b.dataset.v = v; b.textContent = label;
+      b.onclick = () => onPick(v);
+      return b;
+    }));
+  }
+  seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === cur)));
+}
+function syncRider() {
+  const cam = CAM.sel ? camById(CAM.sel) : null;
+  const on = !!cam && riderPos(cam) === "back" && !CAM.lidar;
+  $("riderBar").hidden = !on || (CAM.noLens && CAM.noRes);
+  if (!on) return;
+  const rd = riderFor(cam.id), st = (rd && rd.status) || {};
+  const lens = (cam.meta && cam.meta.lens) || st.lens || "wide";
+  const have = rd && Array.isArray(rd.lenses) && rd.lenses.length ? rd.lenses : st.lenses && st.lenses.length ? st.lenses : null;
+  $("lensSeg").hidden = CAM.noLens;
+  segButtons($("lensSeg"), have ? LENSES.filter((l) => have.includes(l[0])) : LENSES, lens, (v) => riderLens(cam, v));
+  $("resSeg").hidden = CAM.noRes;
+  segButtons($("resSeg"), RES, st.max_res || "1080p", (v) => riderRes(v));
+}
+async function riderPost(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: watchHeaders(true), body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    return { status: r.status, ok: r.ok && j.ok !== false, error: j.error };
+  } catch (e) { return { status: 0, ok: false, error: "hub not reachable" }; }
+}
+async function riderLens(cam, lens) {
+  if (lens === ((cam.meta && cam.meta.lens) || "")) return;
+  // POST /rider/lens (v1.2): the phone switches its back camera and re-declares; the camera id stays the same
+  const r = await riderPost("/rider/lens", { lens });
+  if (r.status === 404) { CAM.noLens = true; syncRider(); return; }
+  if (!r.ok) flashHint(r.status === 403 ? "Pair as pilot to switch the lens" : r.error || "Lens not switched");
+}
+async function riderRes(resolution) {
+  const r = await riderPost("/rider/stream", { resolution });
+  if (r.status === 404) { CAM.noRes = true; syncRider(); return; }
+  if (!r.ok) flashHint(r.error || "Stream size not changed");
+}
+
 // M -> odom with the hub's map transform (pins are drawn in odom, like the path)
 function mToOdom(g) {
   const T = S.state && S.state.map ? S.state.map.T_M_odom : null;
@@ -611,10 +732,10 @@ function drawCamBoxes() {
     return d;
   }));
 }
-setInterval(() => { drawCamBoxes(); syncCamPins(); }, 1000);
+setInterval(() => { drawCamBoxes(); syncCamPins(); syncStrip(); }, 1000);
 
-// Watch rules (contract v1.1): GET/POST/DELETE /watch/rules on the hub (pairing code header when the hub has one)
-const RULES = { list: null, busy: false, err: null };
+// Watch sheet: rules (contract v1.1, GET/POST/DELETE /watch/rules) + reports (GET /reports). Pairing code as header.
+const RULES = { list: null, busy: false, err: null, open: false };
 function watchHeaders(json) {
   const h = json ? { "Content-Type": "application/json" } : {};
   const c = storedCode(); if (c) h["X-Pair-Code"] = c;
@@ -628,25 +749,23 @@ function untilText(r) {
   const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return d.getHours() === 0 && d.getMinutes() === 0 ? "until midnight" : today ? `until ${t}` : `until ${d.toLocaleDateString()} ${t}`;
 }
+function emptyRow(text) { const li = document.createElement("li"); li.className = "empty-row"; li.textContent = text; return li; }
 function renderRules() {
-  const card = $("rulesCard");
-  card.hidden = RULES.list === null;  // no Watch behind this hub: nothing shown
-  if (RULES.list === null) return;
   const ul = $("rulesList");
-  if (!RULES.list.length) {
-    const li = document.createElement("li"); li.className = "empty-row";
-    li.textContent = "No rules. Add one in plain words; the camera checks it all day, Claude only looks when something matches.";
-    ul.replaceChildren(li);
-  } else {
+  const none = RULES.list === null;
+  $("ruleText").disabled = none;
+  if (none) ul.replaceChildren(emptyRow("Watch is not connected to this hub. Start Watch with a camera to add rules."));
+  else if (!RULES.list.length) ul.replaceChildren(emptyRow("No rules. Add one in plain words; the camera checks it all day, Claude only looks when something matches."));
+  else {
     ul.replaceChildren(...RULES.list.map((r) => {
       const li = document.createElement("li"); li.dataset.active = String(!!r.active);
       const main = document.createElement("div"); main.className = "rule-main";
       const tx = document.createElement("span"); tx.className = "rule-text"; tx.textContent = r.text; tx.title = r.summary || r.text;
       const off = r.enabled === false;
       const meta = document.createElement("span"); meta.className = "caption secondary";
-      const state = off ? "Off" : r.active ? "● Watching now" : "Not active (outside its time)";
+      const state = off ? "Off" : r.active ? "Watching now" : "Not active (outside its time)";
       const last = r.last_fired ? `last fired ${new Date((typeof r.last_fired === "number" ? r.last_fired * 1000 : Date.parse(r.last_fired))).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
-      meta.textContent = [state, r.action === "dispatch" ? "sends the dog" : "notifies", (r.labels || []).join(", "),
+      meta.textContent = [state, r.action === "dispatch" ? "sends the dog to photograph it" : "notifies you", (r.labels || []).join(", "),
         r.active ? untilText(r) : "", r.fires ? `fired ${r.fires}×` : "", last].filter(Boolean).join(" · ");
       if (r.active && !off) meta.style.color = "var(--success-fg)";
       main.append(tx, meta);
@@ -660,12 +779,12 @@ function renderRules() {
       return li;
     }));
   }
-  const n = RULES.list.filter((r) => r.active).length;
-  $("rulesInfo").textContent = RULES.err ? RULES.err : n ? `${n} active` : "Standing orders for the fixed cameras";
-  $("ruleAddBtn").disabled = RULES.busy;
+  const n = none ? 0 : RULES.list.filter((r) => r.active && r.enabled !== false).length;
+  $("rulesInfo").textContent = RULES.err ? RULES.err : none ? "Watch not connected" : n ? `${n} rule${n === 1 ? "" : "s"} watching now` : "Standing orders for the fixed cameras";
+  $("ruleAddBtn").disabled = RULES.busy || none;
+  $("watchCount").textContent = String(n); $("watchCount").hidden = !n;
 }
 async function pollRules() {
-  if (!CAM.list.length) { RULES.list = null; return renderRules(); }
   try {
     const r = await fetch("/watch/rules", { headers: watchHeaders(false), cache: "no-store" });
     if (r.status === 404) RULES.list = null;
@@ -696,12 +815,83 @@ $("ruleForm").addEventListener("submit", async (ev) => {
   RULES.busy = false;
   pollRules();
 });
-setInterval(pollRules, 5000);
+// /reports needs the pairing code as a header on a coded hub: images and the PDF go through fetch -> blob then.
+const REPORTS = { list: null, blobs: [] };
+async function authedSrc(url) {
+  if (!storedCode()) return url;
+  const r = await fetch(url, { headers: watchHeaders(false) });
+  if (!r.ok) throw new Error(String(r.status));
+  const u = URL.createObjectURL(await r.blob()); REPORTS.blobs.push(u); return u;
+}
+function fmtWhen(v) {
+  const d = new Date(typeof v === "number" ? v * 1000 : v);
+  if (isNaN(d)) return "";
+  return new Date().toDateString() === d.toDateString() ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+async function pollReports() {
+  let list = null, err = null;
+  try {
+    const r = await fetch("/reports", { headers: watchHeaders(false), cache: "no-store" });
+    if (r.ok) list = (await r.json()).reports || [];
+    else err = r.status === 403 ? "Pair as pilot to see reports." : r.status === 404 ? "This hub does not write reports." : `Reports not loaded (${r.status}).`;
+  } catch (e) { err = "Hub not reachable."; }
+  const sig = JSON.stringify(list ? list.map((x) => [x.id, x.status, x.thumb]) : err);
+  if (REPORTS.sig === sig) return;
+  REPORTS.sig = sig;
+  REPORTS.blobs.forEach((u) => URL.revokeObjectURL(u)); REPORTS.blobs = [];
+  const ul = $("reportsList");
+  if (!list) return ul.replaceChildren(emptyRow(err));
+  if (!list.length) return ul.replaceChildren(emptyRow("No reports yet. The dog writes one after every Watch dispatch or task."));
+  ul.replaceChildren(...list.slice(0, 30).map((x) => {
+    const li = document.createElement("li");
+    const a = document.createElement("a");
+    a.href = `/reports/${encodeURIComponent(x.id)}.pdf`; a.target = "_blank"; a.rel = "noopener";
+    a.onclick = (e) => {
+      if (!storedCode()) return; // plain link works on an open hub
+      e.preventDefault();
+      const w = window.open("", "_blank");
+      authedSrc(a.href).then((u) => { if (w) w.location = u; }).catch(() => { if (w) w.close(); flashHint("Report PDF not loaded"); });
+    };
+    const th = document.createElement("img"); th.className = "thumb"; th.alt = "";
+    if (x.thumb) authedSrc(x.thumb).then((u) => { th.src = u; }).catch(() => {});
+    const main = document.createElement("span"); main.className = "report-main";
+    const t = document.createElement("span"); t.className = "report-title"; t.textContent = x.title || x.id;
+    const sub = document.createElement("span"); sub.className = "report-sub caption secondary";
+    sub.textContent = [fmtWhen(x.started), x.status_text || x.status, x.line].filter(Boolean).join(" · ");
+    main.append(t, sub);
+    const pdf = document.createElement("span"); pdf.className = "pdf"; pdf.textContent = "PDF";
+    a.append(th, main, pdf); li.append(a);
+    return li;
+  }));
+}
+// Stop and Kill stay visible and clickable: the sheet ends above them (they also sit above the scrim).
+function fitSheet() {
+  const top = document.querySelector(".safety").getBoundingClientRect().top;
+  const free = window.innerHeight - top;
+  $("watchSheet").style.bottom = free > 0 && free < window.innerHeight * 0.4 ? `${Math.round(free + 8)}px` : "0px";
+}
+window.addEventListener("resize", () => { if (RULES.open) fitSheet(); });
+function setSheet(open) {
+  if (open) fitSheet();
+  RULES.open = open;
+  const sh = $("watchSheet");
+  sh.classList.toggle("open", open);
+  sh.inert = !open; sh.setAttribute("aria-hidden", String(!open));
+  $("sheetScrim").hidden = !open;
+  $("watchBtn").setAttribute("aria-expanded", String(open));
+  if (open) { pollRules(); pollReports(); $("sheetClose").focus(); } else $("watchBtn").focus();
+}
+$("watchBtn").onclick = () => setSheet(!RULES.open);
+$("sheetClose").onclick = () => setSheet(false);
+$("sheetScrim").onclick = () => setSheet(false);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && RULES.open) setSheet(false); });
+setInterval(() => { pollRules(); if (RULES.open) pollReports(); }, 5000);
 setTimeout(pollRules, 800);
 new ResizeObserver(() => drawCamBoxes()).observe($("camBoxes"));
 img.onerror = () => { $("videoEmpty").hidden = false; setTimeout(startVideo, 1500); };
 setInterval(() => { $("videoEmpty").hidden = img.naturalWidth > 0; }, 500);
-startVideo();
+startVideo(); syncStrip();
 
 // ---------------------------------------------------------------- health (extras: mode, read_only, code_required)
 async function pollHealth() {
@@ -737,8 +927,118 @@ function signal(dl) {
   return { bars, text: parts.join(" · "), tone: bars <= 1 ? "critical" : bars === 2 ? "warning" : "" };
 }
 
+// ---------------------------------------------------------------- dog audio (PROTOCOL.md "Dog audio (v1)")
+// Listen: GET /audio/listen (raw 16 kHz PCM16) into WebAudio. Talk: getUserMedia (secure origin: use
+// http://localhost) -> 16 kHz PCM16 -> binary [2]"ao"[pcm] on the WS after audio_talk on.
+const AUD = { listening: false, talking: false, ctx: null, abort: null, next: 0, stream: null, src: null, node: null };
+function audioCtx() {
+  if (!AUD.ctx) AUD.ctx = new AudioContext();
+  if (AUD.ctx.state === "suspended") AUD.ctx.resume();
+  return AUD.ctx;
+}
+async function toggleListen() {
+  if (AUD.listening) { AUD.listening = false; if (AUD.abort) AUD.abort.abort(); syncAudio(); return; }
+  const ctx = audioCtx();
+  const ac = new AbortController();
+  AUD.abort = ac; AUD.listening = true; AUD.next = 0; syncAudio();
+  try {
+    const r = await fetch("/audio/listen", { headers: watchHeaders(false), signal: ac.signal, cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 403 ? "Pair as pilot to listen" : r.status === 404 ? "No microphone on the dog" : `Listen failed (${r.status})`);
+    const rate = Number(r.headers.get("X-Audio-Rate")) || 16000;
+    const rd = r.body.getReader();
+    let carry = new Uint8Array(0);
+    while (AUD.listening) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      let b = value;
+      if (carry.length) { const m = new Uint8Array(carry.length + b.length); m.set(carry); m.set(b, carry.length); b = m; }
+      const n = b.length >> 1;
+      carry = b.slice(n * 2);
+      if (!n) continue;
+      const dv = new DataView(b.buffer, b.byteOffset, n * 2);
+      const buf = ctx.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) ch[i] = dv.getInt16(i * 2, true) / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (AUD.next < now + 0.03 || AUD.next > now + 0.5) AUD.next = now + 0.12; // small cushion; never drift past 0.5 s
+      src.start(AUD.next);
+      AUD.next += buf.duration;
+    }
+    if (AUD.listening) flashHint("The dog's microphone went away");
+  } catch (e) {
+    if (e.name !== "AbortError") flashHint(e.message || "Listen failed");
+  }
+  AUD.listening = false; syncAudio();
+}
+async function toggleTalk() {
+  if (AUD.talking) { stopTalk(); send({ t: "audio_talk", on: false }); return; }
+  if (S.role !== "pilot") { // talking is a pilot call (same pairing code), not taking control
+    if (S.health && S.health.code_required && !storedCode()) { S.codeFor = "talk"; openCode(""); return; }
+    S.wantPilot = true; sendHello();
+    for (let i = 0; i < 20 && S.role !== "pilot"; i++) await new Promise((r) => setTimeout(r, 100));
+    if (S.role !== "pilot") { flashHint("Pair as pilot to talk"); return; }
+  }
+  try {
+    const ctx = audioCtx();
+    AUD.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    AUD.src = ctx.createMediaStreamSource(AUD.stream);
+    const node = ctx.createScriptProcessor(2048, 1, 1);
+    const ratio = ctx.sampleRate / 16000;
+    node.onaudioprocess = (ev) => {
+      if (!AUD.talking) return;
+      const inp = ev.inputBuffer.getChannelData(0);
+      const out = new Int16Array(Math.floor(inp.length / ratio));
+      for (let i = 0; i < out.length; i++) {
+        const a = Math.floor(i * ratio), z = Math.min(inp.length, Math.floor((i + 1) * ratio));
+        let sum = 0;
+        for (let j = a; j < z; j++) sum += inp[j];
+        out[i] = Math.max(-1, Math.min(1, sum / Math.max(1, z - a))) * 32767;
+      }
+      const msg = new Uint8Array(3 + out.byteLength);
+      msg[0] = 2; msg[1] = 97; msg[2] = 111; // "ao"
+      msg.set(new Uint8Array(out.buffer), 3);
+      if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(msg);
+    };
+    AUD.src.connect(node); node.connect(ctx.destination); // silent output; needed for the processor to run
+    AUD.node = node; AUD.talking = true;
+    send({ t: "audio_talk", on: true });
+  } catch (e) {
+    stopTalk();
+    flashHint(window.isSecureContext ? "Microphone blocked" : "Talk needs http://localhost (browser mic rule)");
+  }
+  syncAudio();
+}
+function stopTalk() {
+  AUD.talking = false;
+  if (AUD.node) { AUD.node.onaudioprocess = null; AUD.node.disconnect(); AUD.node = null; }
+  if (AUD.src) { AUD.src.disconnect(); AUD.src = null; }
+  if (AUD.stream) { AUD.stream.getTracks().forEach((t) => t.stop()); AUD.stream = null; }
+  syncAudio();
+}
+function onTalkResult(m) {
+  if (!m.ok) { stopTalk(); flashHint(m.reason || "Talk refused"); return; }
+  if (m.on === false && AUD.talking) { stopTalk(); if (m.reason && m.reason !== "done") flashHint(`Talk ended: ${m.reason}`); }
+}
+function syncAudio() {
+  const st = S.state || {};
+  const src = (st.audio_sources || []).length > 0, snk = (st.audio_sinks || []).length > 0;
+  $("audioBar").hidden = !(src || snk || AUD.listening || AUD.talking);
+  const lb = $("listenBtn"), tb = $("talkBtn");
+  lb.disabled = !src && !AUD.listening;
+  lb.setAttribute("aria-pressed", String(AUD.listening));
+  lb.textContent = AUD.listening ? "Listening" : "Listen";
+  tb.disabled = !snk && !AUD.talking;
+  tb.classList.add("talking");
+  tb.setAttribute("aria-pressed", String(AUD.talking));
+  tb.textContent = AUD.talking ? "Talking · tap to stop" : "Talk";
+}
+$("listenBtn").addEventListener("click", toggleListen);
+$("talkBtn").addEventListener("click", toggleTalk);
+
 function render() {
   const st = S.state, h = S.health;
+  syncAudio();
 
   // header line: what the hub is connected to
   let mode = "Connecting to the hub";
@@ -763,8 +1063,10 @@ function render() {
   const vfps = h ? h.fps_video : st && st.dog_link ? st.dog_link.video_fps : null;
   stat("stVideo", vfps != null ? `${Number(vfps).toFixed(1)} fps` : "Unknown", vfps != null && vfps < 5 ? "warning" : "");
   const cam = CAM.sel ? camById(CAM.sel) : null;
-  $("videoChip").textContent = cam ? `${cam.name} · ${cam.live ? "live" : "no signal"}${cam.live && cam.fps ? ` · ${Number(cam.fps).toFixed(0)} fps` : ""}`
-    : vfps != null ? `Front camera · live · ${Number(vfps).toFixed(0)} fps` : "Front camera · live";
+  const rst = cam && cam.kind === "phone" ? (riderFor(cam.id) || {}).status || {} : {};
+  const rres = rst.res ? ` · ${String(rst.res).toUpperCase().replace("P", "p")}${rst.max_res && rst.max_res !== rst.res ? ` (top ${String(rst.max_res).replace("4k", "4K")})` : ""}` : "";
+  $("videoChip").textContent = cam ? `${cam.name} · ${cam.live ? "live" : "no signal"}${cam.live && cam.fps ? ` · ${Number(cam.fps).toFixed(0)} fps` : ""}${rres}`
+    : vfps != null ? `Dog camera · live · ${Number(vfps).toFixed(0)} fps` : "Dog camera · live";
 
   // obstacle avoidance (hub lane, additive): state.avoid true/false/null, /health move_via
   const avoid = st ? st.avoid : null;

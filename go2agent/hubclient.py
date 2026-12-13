@@ -90,7 +90,7 @@ class HubClient:
         key = None
         if t == "goal_result":
             key = ("goal_result", m.get("req"))
-        elif t in ("agent_turn_result", "agent_action_result", "agent_nudge_result"):
+        elif t in ("agent_turn_result", "agent_action_result", "agent_nudge_result", "agent_tight_result"):
             key = (t, m.get("id"))
         elif t == "memory_result":
             key = ("memory_result", m.get("id"))

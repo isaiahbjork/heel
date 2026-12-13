@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 
-from .agent import Agent
+from .agent import MAX_CALLS, MAX_VIEWPOINTS, Agent
 from .hubclient import HubClient
 
 
@@ -37,7 +37,8 @@ class FakeFactory:
 
 async def amain(a) -> None:
     hub = HubClient(a.hub, name=a.name)
-    agent = Agent(hub, client=FakeFactory() if a.fake else None, max_viewpoints=a.max_viewpoints, max_calls=a.max_calls)
+    agent = Agent(hub, client=FakeFactory() if a.fake else None, max_viewpoints=a.max_viewpoints or MAX_VIEWPOINTS,
+                  max_calls=a.max_calls or MAX_CALLS)
     stop = asyncio.Event()
     await asyncio.gather(hub.run(stop), agent.run(stop))
 
@@ -46,8 +47,8 @@ def main():
     p = argparse.ArgumentParser(prog="go2agent")
     p.add_argument("--hub", default=os.environ.get("GO2AGENT_HUB", "http://127.0.0.1:8765"))
     p.add_argument("--name", default="agent")  # the controller name while look_around turns (the app knows "agent")
-    p.add_argument("--max-viewpoints", type=int, default=int(os.environ.get("GO2AGENT_MAX_VIEWPOINTS", 8)))
-    p.add_argument("--max-calls", type=int, default=int(os.environ.get("GO2AGENT_MAX_CALLS", 20)))
+    p.add_argument("--max-viewpoints", type=int, default=None, help="default: unlimited (env GO2AGENT_MAX_VIEWPOINTS)")
+    p.add_argument("--max-calls", type=int, default=None, help="default: unlimited (env GO2AGENT_MAX_CALLS)")
     p.add_argument("--fake", action="store_true", help="scripted stand-in for Claude: no key, no API calls")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")

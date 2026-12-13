@@ -33,8 +33,30 @@ EFFORT = os.environ.get("GO2AGENT_EFFORT", "medium")
 KEY_PATH = Path(os.environ.get("GO2AGENT_KEY_FILE", str(Path.home() / ".anthropic_api_key")))
 # Server-side refusal fallback would re-run a declined request on ANOTHER model: off, so every call stays on MODEL.
 FALLBACKS = False
-MAX_VIEWPOINTS = int(os.environ.get("GO2AGENT_MAX_VIEWPOINTS", "8"))
-MAX_CALLS = int(os.environ.get("GO2AGENT_MAX_CALLS", "20"))
+
+
+def _opt_int(v):
+    """An env limit: unset / empty / "0" / "none" = no limit (None)."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+# No artificial limits ("unlimited"). Viewpoints and model calls are unlimited by default (env sets a
+# cap for tests / debugging); the only stop is a cost / time safety the user sees live (state.agent.cost_usd,
+# elapsed_s) and can end with Stop. At the cap Claude is told to report; 3 calls later the task ends.
+MAX_VIEWPOINTS = _opt_int(os.environ.get("GO2AGENT_MAX_VIEWPOINTS"))
+MAX_CALLS = _opt_int(os.environ.get("GO2AGENT_MAX_CALLS"))
+MAX_COST_USD = float(os.environ.get("GO2AGENT_MAX_COST_USD", "0"))  # 0 = no cap (unlimited; Stop ends a task)
+MAX_TASK_MIN = float(os.environ.get("GO2AGENT_MAX_TASK_MIN", "0"))  # 0 = no cap
+CAP_GRACE_CALLS = 3
+# claude-opus-5-5 list prices, $ per 1M tokens (claude-api skill, cached 2026-11-03): input 4, output 20, cache read
+# 0.20, cache write 1.25 x input. Display / safety only.
+PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}
+FAR_HIT_M = 6.0  # a drive-time detector hit further than this does not pause the drive (12-12: blue barrels 11 m off)
+HIT_SKIP_M = 1.5  # a hit this close to one Claude already rejected does not pause again
 LOOK_STEPS = 5
 HIT_SCORE = 0.45  # detector score that pauses a drive
 FULL_W = 1280  # camera frames are fetched and stored at the source resolution (Go2 front camera 1280x720)
@@ -117,6 +139,8 @@ class Task:
     usage: dict = field(default_factory=lambda: {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0})
     cancel_reason: str | None = None
     t0: float = field(default_factory=time.time)  # task start (epoch)
+    capped: int = 0  # calls since the cost / time cap was reached
+    tight_on: bool = False  # this task turned the hub's Tight mode on (set_tight / auto at a narrow gap)
     # every image Claude was shown in this task, by frame id (memory id; negative = local, hub without memory):
     # {kind: "camera"|"map", live: bool (taken by this task) , t: epoch taken, pose: {x,y,yaw}|None, w, h, jpeg?, src}
     frames: dict = field(default_factory=dict)
@@ -165,7 +189,9 @@ class Agent:
         t = self.task
         if t is not None and self.runner is not None and not self.runner.done():
             st = {"status": "working", "model": MODEL, "effort": EFFORT, "id": t.id, "task": t.text[:200], "step": t.step,
-                  "calls": t.calls, "viewpoints": _vps(t), "chat": t.chat, "queued": len(t.inbox)}
+                  "calls": t.calls, "viewpoints": _vps(t), "chat": t.chat, "queued": len(t.inbox),
+                  "cost_usd": round(_cost(t.usage), 3), "elapsed_s": round(time.time() - t.t0),
+                  "cap": {"cost_usd": MAX_COST_USD, "minutes": MAX_TASK_MIN}}
         else:
             self.status = self._base_status()
             st = {"status": self.status, "model": MODEL, "effort": EFFORT, "task": None, "step": None, "calls": 0, "viewpoints": [], "chat": None,
@@ -295,10 +321,28 @@ class Agent:
                  f"Dog pose: x {pose.get('x', 0):.2f}, y {pose.get('y', 0):.2f}, yaw {math.degrees(pose.get('yaw', 0)):.0f} deg.",
                  "Mode: " + ("PLAN ONLY (the dog will not move; plan and show viewpoints)" if plan_only else "DRIVE (the dog moves)")
                  + ("" if dimos else "; DimOS planner is NOT connected, go_to will fail"),
-                 f"Budgets: {self.max_viewpoints} viewpoints, {self.max_calls} model calls.",
+                 self._limits_line(),
                  f"Local detector target: {t.target.label() if t.target else 'none (no simple colour in the task)'}.",
                  _cams_block(st.get("cameras"), (st.get("map") or {}).get("T_M_odom"))]
         return "\n".join(lines)
+
+    def _limits_line(self) -> str:
+        caps = []
+        if self.max_viewpoints is not None:
+            caps.append(f"{self.max_viewpoints} viewpoints")
+        if self.max_calls is not None:
+            caps.append(f"{self.max_calls} model calls")
+        return ("Limits: " + (", ".join(caps) if caps else "no step or viewpoint limit") +
+                (f"; safety cap ${MAX_COST_USD:g} / {MAX_TASK_MIN:g} min" if (MAX_COST_USD or MAX_TASK_MIN) else "; no cost or time cap") +
+                " (the user sees the cost live and can Stop). Work until the task is done.")
+
+    def _over_cap(self, t: Task) -> str | None:
+        c, m = _cost(t.usage), (time.time() - t.t0) / 60.0
+        if MAX_COST_USD and c >= MAX_COST_USD:
+            return f"${c:.2f} spent (cap ${MAX_COST_USD:g})"
+        if MAX_TASK_MIN and m >= MAX_TASK_MIN:
+            return f"{m:.0f} min (cap {MAX_TASK_MIN:g} min)"
+        return None
 
     async def _first_extra(self, t: Task) -> list:
         """A Watch task names its event snapshot (/cameras/<cam>/events/<id>.jpg): show it with the task (saves a call)."""
@@ -349,8 +393,12 @@ class Agent:
         try:
             while True:
                 self.check()
-                if t.calls >= self.max_calls:
+                if self.max_calls is not None and t.calls >= self.max_calls:
                     await self._finish("failed", f"call budget used ({self.max_calls} calls); no report")
+                    return
+                if t.capped > CAP_GRACE_CALLS:
+                    await self._finish("failed", f"safety cap reached ({self._over_cap(t)}); no report. Say \"keep "
+                                       "going\" to continue in this chat.")
                     return
                 t.step = "thinking"
                 t.calls += 1
@@ -436,8 +484,15 @@ class Agent:
                 if finished:
                     return
                 results += self._take_inbox(t)
-                if t.calls == self.max_calls - 1:
+                if self.max_calls is not None and t.calls == self.max_calls - 1:
                     results.append({"type": "text", "text": "Budget: your next model call is the last one. Call report now."})
+                cap = self._over_cap(t)
+                if cap:
+                    t.capped += 1
+                    if t.capped == 1:
+                        log.info("task %s: safety cap %s", t.id, cap)
+                        results.append({"type": "text", "text": f"Safety cap reached: {cap}. Report now: what you "
+                                        "found, where you looked, what is left. The user can say keep going."})
                 messages.append({"role": "user", "content": results})
         except (asyncio.CancelledError, Cancelled):
             reason = t.cancel_reason or "cancelled"
@@ -601,7 +656,7 @@ class Agent:
             cameras=cams)
         info = {"dog": {k: round(v, 2) for k, v in pose.items()}, "extent": {k: float(v) for k, v in meta.items()},
                 "places": [p.get("name") for p in places][:20], "coverage": cov is not None,
-                "map_points": (cloud or {}).get("count", 0), "viewpoints_left": self.max_viewpoints - self._vp_used(t)}
+                "map_points": (cloud or {}).get("count", 0), "viewpoints_left": self._vp_left(t)}
         if cams:
             info["cameras_drawn"] = [c["id"] for c in cams]
         mid = await self._shown(t, _png_to_jpeg(png), pose, kind="map", src="map_image")
@@ -771,6 +826,9 @@ class Agent:
                                 f"{[round(v) for v in box]} ({'NOW' if f['live'] else 'MEMORY'}), {size[0]}x{size[1]} px, "
                                 f"x{size[0] / box[2]:.1f}. You may cite zoom frame {zid} with px in it (locate / report)."}]
 
+    def _vp_left(self, t: Task):
+        return "unlimited" if self.max_viewpoints is None else self.max_viewpoints - self._vp_used(t)
+
     def _vp_used(self, t: Task) -> int:
         return sum(1 for v in t.viewpoints if not v.get("approach") and not v.get("leg"))
 
@@ -801,7 +859,7 @@ class Agent:
         cont = t.trip is not None and math.hypot(x - t.trip["x"], y - t.trip["y"]) < 0.5  # next leg of the same trip
         if not cont:
             t.trip = None
-        if not approach and not cont and self._vp_used(t) >= self.max_viewpoints:
+        if self.max_viewpoints is not None and not approach and not cont and self._vp_used(t) >= self.max_viewpoints:
             return f"viewpoint budget used ({self.max_viewpoints}): report now", True
         if plan is not None:
             t.planned = [{"x": round(float(p["x"]), 2), "y": round(float(p["y"]), 2)} for p in plan[:10]
@@ -885,7 +943,7 @@ class Agent:
             await self.hub.send(t="cancel_goal")  # plan shown; nothing should stay queued
             out = {"result": "plan only: the dog did not move", "planned_path_points": len(path or []),
                    "path_m": round(_plen(path), 1) if path else None,
-                   "viewpoints_left": self.max_viewpoints - self._vp_used(t)}
+                   "viewpoints_left": self._vp_left(t)}
             rc = await self._route(path, gx, gy) if path else None
             if rc:
                 out["route"] = _route_out(rc)
@@ -894,7 +952,40 @@ class Agent:
         accept = bool(accept_route) or bool(cont and t.trip.get("accept"))
         trip = {"x": x, "y": y, "stop_m": stop_m, "sure": sure, "accept": accept,
                 "legs_done": t.trip["legs_done"] if cont else 0}
-        return _with_note(await self._drive(t, gx, gy, seq0, d, approach, trip), snap_note)
+        res = await self._drive(t, gx, gy, seq0, d, approach, trip)
+        res = await self._tight_retry(t, res, gx, gy, d, approach, trip)
+        return _with_note(res, snap_note)
+
+    async def _tight_retry(self, t: Task, res, gx, gy, d, approach, trip):
+        """12-12 16:19: DimOS gave up at a 0.40 m gap ("Tight mode plans for 0.40 m") with Tight off; the user had to
+        say "keep going" and later switched Tight on by hand. A no-path at a gap the body fits through, with Tight off:
+        switch Tight on (task-scoped, the hub turns it off at the end) and send the same goal once more."""
+        if not (isinstance(res, tuple) and isinstance(res[0], str) and res[0].startswith('{"result": "no path"')):
+            return res
+        try:
+            info = json.loads(res[0])
+        except ValueError:
+            return res
+        pw = _planner_width(info.get("planner"))
+        if pw is None or pw < locate.PLAN_TIGHT_M - 0.05 or self.hub.state.get("tight") or self.plan_only():
+            return res
+        r = await self._set_tight(t, True)
+        if not r or not r.get("ok"):
+            info["tight"] = f"could not switch Tight on: {(r or {}).get('reason') or 'no answer'}"
+            return json.dumps(info), True
+        log.info("narrow gap (%.2f m): tight on, goal (%.2f, %.2f) again", pw, gx, gy)
+        await self.event("say", f"Narrow gap (~{pw:.2f} m): switching to tight mode and trying again.")
+        t.failed_goals = [g for g in t.failed_goals if math.hypot(g[0] - gx, g[1] - gy) >= 0.05]
+        await asyncio.sleep(1.0)  # DimOS picks the new width up from state
+        seq0 = self.hub.dimos_seq
+        r = await self.hub.request("goal", "goal_result", 5.0, x=round(gx, 3), y=round(gy, 3))
+        if not r or not r.get("ok"):
+            return res
+        t.goal_active = True
+        res2 = await self._drive(t, gx, gy, seq0, d, approach, trip)
+        return _append(res2, "tight mode: switched ON by the agent for this narrow gap (the planner plans for "
+                             "0.40 m); it goes off when the task ends. If it still fails: the gap result says how "
+                             "to go through with face + nudge.")
 
     async def _snap(self, gx, gy, pose, target=None, stop_m=0.0):
         """Goal -> the most open known-floor point within 1 m (locate.snap_goal over the merged map + brake grid).
@@ -989,16 +1080,24 @@ class Agent:
                     t.goal_active = False
                     t.trip = None
                     return json.dumps({"result": "arrived", "pose": _r(self.pose()),
-                                       "viewpoints_left": self.max_viewpoints - self._vp_used(t)})
+                                       "viewpoints_left": self._vp_left(t)})
                 if st == "failed":
                     t.goal_active = False
                     return await self._no_path(t, gx, gy, d.get("reason"))
                 if st == "idle" and started:
                     t.goal_active = False
-                    return json.dumps({"result": "stopped", "reason": d.get("reason"), "pose": _r(self.pose())}), True
+                    return json.dumps({"result": "stopped", "reason": d.get("reason"), "pose": _r(self.pose()),
+                                       "next": "the planner stopped (someone else's goal or a cancel): check "
+                                               "camera_frames, then go_to again or report"}), True
             if time.monotonic() > end:
                 await self._stop_goal()
-                return json.dumps({"result": "timeout", "pose": _r(self.pose())}), True
+                p = self.pose()
+                left = math.hypot(gx - p["x"], gy - p["y"])
+                return json.dumps({"result": "timeout", "pose": _r(p), "goal_left_m": round(left, 2),
+                                   "next": ("close enough: work from here (face / camera_frames)" if left < 1.2 else
+                                            "it did not get there in time: clearance() and gap_check(goal) to see "
+                                            "what holds it (a narrow gap: set_tight + nudge through); else a nearer "
+                                            "point on known floor")}), True
             now = time.monotonic()
             if t.target is not None and not approach and now - last_det > 0.6:
                 last_det = now
@@ -1007,7 +1106,9 @@ class Agent:
                 for h in self._detect(t, j, pose) if j else []:
                     if h["score"] < HIT_SCORE or "x" not in h:
                         continue
-                    if any(math.hypot(h["x"] - px, h["y"] - py) < 1.0 for px, py in t.paused_at):
+                    if (h.get("range_m") or 0) > FAR_HIT_M:
+                        continue  # far: the size-based range is poor; the dog gets closer anyway (12-12 barrels 11 m)
+                    if any(math.hypot(h["x"] - px, h["y"] - py) < HIT_SKIP_M for px, py in t.paused_at):
                         continue  # Claude already saw this one
                     await self._stop_goal()  # pause: DimOS stops, the dog stands
                     fid = await self._shown(t, j, pose, src="detector")
@@ -1028,10 +1129,14 @@ class Agent:
         legs = route["legs"]
         if len(legs) < 2:
             return None
-        if route["suspect"] or route["unknown_frac"] >= locate.SUSPECT_UNKNOWN or \
-                (not trip.get("sure") and route["path_m"] > LEG_TRIP_M):
+        # 12-12 16:23 "Come to the patio": 8 legs of 3-4 m over known floor, a stop + model call + replan + turn
+        # each; the user stopped it. Over floor the LiDAR has seen, drive through (the detector still pauses on a hit);
+        # pause only where the route runs into never-seen floor, or a route that is mostly unseen.
+        if route["unknown_frac"] >= locate.SUSPECT_UNKNOWN:
             return legs[0]
-        return None
+        if trip.get("sure"):
+            return None
+        return next((g for g in legs[:-1] if g["why"] == "unknown edge"), None)
 
     async def _reachable(self, gx, gy):
         cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
@@ -1048,13 +1153,50 @@ class Agent:
         t.failed_goals.append((gx, gy))
         sug = await self._reachable(gx, gy)
         log.info("no path to (%.2f, %.2f): %s; suggestion %s", gx, gy, reason, sug)
-        return json.dumps({"result": "no path", "goal": [round(gx, 2), round(gy, 2)], "planner": reason,
-                           "meaning": "unreachable or too narrow for the dog from here; do NOT retry this point or "
-                                      "one within 0.5 m",
-                           "reachable_near": list(sug) if sug else None,
-                           "next": "go_to reachable_near (or another point on open known floor, white on map_image, "
-                                   "0.5 m+ from obstacles), then look from there",
-                           "pose": _r(self.pose())}), True
+        out = {"result": "no path", "goal": [round(gx, 2), round(gy, 2)], "planner": reason,
+               "meaning": "unreachable or too narrow for the planner from here; do NOT retry this point or one "
+                          "within 0.5 m with go_to",
+               "reachable_near": list(sug) if sug else None,
+               "next": "go_to reachable_near (or another point on open known floor, white on map_image, 0.5 m+ from "
+                       "obstacles), then look from there",
+               "pose": _r(self.pose())}
+        pw = _planner_width(reason)
+        if pw is not None and pw > 0:
+            gap = await self._gap(gx, gy)
+            if gap:
+                out["gap"] = gap
+            w = max(pw, (gap or {}).get("width_m") or 0.0) if gap and not gap.get("open") else pw
+            if w >= locate.GO2_BODY_W + 2 * locate.TIGHT_SIDE_M:
+                out["meaning"] = (f"a narrow gap (~{w:.2f} m by LiDAR, +-0.05) on the way: the planner refuses it, "
+                                  f"but the Go2 body is {locate.GO2_BODY_W} m wide, so it FITS")
+                out["next"] = ("go through it yourself: set_tight(true) if Tight is off; go_to gap.approach "
+                               "(sure true); face(yaw_deg=gap.heading_deg) so the body is square to the gap; "
+                               "clearance(); nudge(forward_m=0.3) repeatedly (left_m +-0.05 to re-centre when one "
+                               "side gets close) until you are past gap.exit; then go_to the goal again. Do not give "
+                               "up or ask the user for a gap that fits.")
+            else:
+                out["next"] = (f"the gap (~{w:.2f} m) is narrower than the body ({locate.GO2_BODY_W} m + 3 cm per "
+                               "side): look for another way round on map_image, or work from this side (camera_zoom, "
+                               "rider_photo, a better angle). " + out["next"])
+        return json.dumps(out), True
+
+    async def _gap(self, gx, gy):
+        p = self.pose()
+        # walls / bins / fences (>= 0.30 m) + the brake grid: the 0.10 m map layer marks gravel and grass (12-12 live
+        # cloud: 6.5k of 11.6k yard cells "occupied" at 0.10, every gap read 0 m)
+        cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+        occ = await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
+        try:
+            return await asyncio.to_thread(locate.gap_check, (p["x"], p["y"]), (gx, gy), occ)
+        except Exception:
+            log.warning("gap check failed", exc_info=True)
+            return None
+
+    async def _set_tight(self, t: Task, on: bool):
+        r = await self.hub.request("agent_tight", "agent_tight_result", 5.0, on=bool(on))
+        if r and r.get("ok") and on:
+            t.tight_on = True
+        return r
 
     async def _store(self, jpeg: bytes, pose: dict | None = None, kind: str = "camera"):
         """Put an image in the hub's camera memory; its frame id (None if the hub has no memory). kind "map" = the
@@ -1081,9 +1223,18 @@ class Agent:
         if r is None:
             return "memory search not available on this hub (no answer)", True
         hits = [h for h in (r.get("hits") or []) if isinstance(h, dict)]
-        t.mem_hits = [{"x": h.get("x"), "y": h.get("y")} for h in hits if h.get("x") is not None][:8]
+        def spot(h):  # where the thing was: a fixed camera's x, y is the CAMERA, so use its event ground point
+            if h.get("fixed"):
+                g = h.get("ground") if isinstance(h.get("ground"), dict) else None
+                return {"x": g["x"], "y": g["y"]} if g and g.get("frame") == "odom" else None
+            return {"x": h.get("x"), "y": h.get("y")} if h.get("x") is not None else None
+        t.mem_hits = [p for p in (spot(h) for h in hits) if p][:8]
         content = [{"type": "text", "text": "MEMORY frames: photos from earlier, NOT what the dog sees now. Things "
-                    "may have moved since. To claim a find, go there and confirm with a live frame. " + json.dumps(
+                    "may have moved since. To claim a find, go there and confirm with a live frame. src = the camera "
+                    "that took it: dog (the dog's camera), rider-back (phone on the dog, facing forward), rider-front "
+                    "(phone on the dog, facing BACKWARD: the thing was behind the dog), watch:<id> (a FIXED camera: "
+                    "its x, y is where the CAMERA is, not the thing; ground = where the thing was, when known). "
+                    "x, y, yaw of dog / rider hits = where the dog was and which way that camera faced. " + json.dumps(
                         {"hits": [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in h.items()}
                                   for h in hits[:8]]})}]
         for k, h in enumerate(hits[:3], 1):
@@ -1094,12 +1245,20 @@ class Agent:
             if j:
                 j = resize_jpeg(j, 768, quality=85)
                 pose = None
-                if h.get("pose_frame") == "odom" and h.get("x") is not None:
+                if h.get("pose_frame") == "odom" and h.get("x") is not None and not h.get("fixed"):
                     pose = {"x": float(h["x"]), "y": float(h["y"]), "yaw": float(h.get("yaw") or 0.0)}
                 taken = float(h["t"]) if isinstance(h.get("t"), (int, float)) else t.t0 - 1.0
                 await self._shown(t, j, pose, live=False, src="memory", fid=int(fid), taken=taken)
+                if h.get("fixed"):
+                    g = h.get("ground") or {}
+                    where = (f"seen by fixed camera '{h.get('camera')}'" + (f" ({h.get('label')}: {h.get('desc')})" if h.get("desc") else "")
+                             + (f", the thing at about ({g.get('x')}, {g.get('y')})" if g.get("frame") == "odom" else ", thing position unknown"))
+                else:
+                    src = h.get("src") or "dog"
+                    cam = {"dog": "dog camera", "rider-back": "rider phone, forward", "rider-front": "rider phone, looking backward"}.get(src, src)
+                    where = f"{cam}, taken from ({h.get('x')}, {h.get('y')})"
                 content.append({"type": "text", "text": f"h{k}: " + self._frame_note(t, int(fid)) +
-                                f", taken from ({h.get('x')}, {h.get('y')}), score {h.get('score')}"})
+                                f", {where}, score {h.get('score')}"})
                 content.append(img_block(j))
         return content
 
@@ -1136,6 +1295,14 @@ class Agent:
                "pose": _r(self.pose())}
         if r.get("brake"):
             out["brake"] = r["brake"]
+        if not r.get("ok") and "brake" in str(r.get("reason") or ""):
+            tight = bool(self.hub.state.get("tight"))
+            side = (r.get("brake") or {}).get("dir")
+            out["next"] = ("the brake stopped it" + (f" ({side} side close)" if side else "") + ": " +
+                           ("" if tight else "if this is a narrow gap the body fits (gap_check), set_tight(true) "
+                            "(3 cm side / 0.15 m front) and nudge again; ") +
+                           "re-centre with a small left_m (+ = left) away from the close side, or face square to the "
+                           "opening first. Do not repeat the same nudge unchanged.")
         return json.dumps(out), not r.get("ok")
 
     async def tool_clearance(self, t: Task):
@@ -1184,6 +1351,229 @@ class Agent:
         t.goal_active = True
         await self._stop_goal()
         return "goal cancelled; the dog stops"
+
+    # go2harness (12-12 runs): tight mode, gaps, perimeter sweeps, turning to a heading, the timeline -------------
+    async def tool_set_tight(self, t: Task, on: bool):
+        if self.plan_only():
+            return "plan only mode: Tight is a driving setting; nothing to change", True
+        r = await self._set_tight(t, bool(on))
+        if r is None:
+            return "no answer from the hub (an older hub without agent_tight: ask the user to switch Tight in the app)", True
+        if not r.get("ok"):
+            return f"tight refused: {r.get('reason')}", True
+        return json.dumps({"tight": r.get("tight"), "note": (
+            "Tight ON: hub brake 3 cm side / 0.15 m front, DimOS plans for a 0.36 m body (passes gaps >= ~0.40 m), "
+            "the dog's own obstacle avoidance off. Go slowly: short go_to legs and nudge. It goes off when this task "
+            "ends; set_tight(false) once you are through.") if r.get("tight") else "Tight OFF: normal clearances."})
+
+    async def tool_gap_check(self, t: Task, x, y):
+        x, y = float(x), float(y)
+        g = await self._gap(x, y)
+        if g is None:
+            return "no map (or the target is within 0.35 m)", True
+        tight = bool(self.hub.state.get("tight"))
+        if g.get("width_m", 0) <= 0 and g.get("blocked_at_m") is not None and "center" not in g:
+            g["meaning"] = (f"the straight line hits an obstacle {g['blocked_at_m']} m out right away: no gap on this "
+                            "line; pick a target point in the opening you see (camera / map_image) and check again")
+        elif g.get("open"):
+            g["meaning"] = "no narrow passage on the straight line (>= 1.2 m everywhere): plain go_to"
+        elif g["fits_normal"]:
+            g["meaning"] = f"narrowest {g['width_m']} m: the planner takes it normally"
+        elif g["fits_tight"]:
+            g["meaning"] = (f"narrowest {g['width_m']} m (+-0.05): too narrow for the normal planner (0.50 m), fits in "
+                            "Tight mode (0.40 m)" + ("" if tight else ": set_tight(true), then go_to"))
+        elif g["fits_body"]:
+            g["meaning"] = (f"narrowest {g['width_m']} m (+-0.05): the planner refuses it even in Tight mode, but the "
+                            f"body ({locate.GO2_BODY_W} m) fits: set_tight(true), go_to approach (sure true), "
+                            "face(yaw_deg=heading_deg), then nudge(forward_m=0.3) steps through to exit")
+        else:
+            g["meaning"] = (f"narrowest {g['width_m']} m (+-0.05): narrower than the body ({locate.GO2_BODY_W} m + "
+                            "3 cm per side): it does not fit; find another way or work from this side")
+        if g.get("blocked_at_m") is not None and "center" in g:
+            g["warning"] = (f"the straight line runs into an obstacle {g['blocked_at_m']} m out: the gap measured is "
+                            "before it; aim x, y at the middle of the opening")
+        g["tight_now"] = tight
+        return json.dumps(g)
+
+    async def tool_perimeter(self, t: Task, see_m: float = 3.0, area: dict | None = None):
+        cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+        p = self.pose()
+        occ = await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
+        see = max(1.5, min(5.0, float(see_m or 3.0)))
+        try:
+            r = await asyncio.to_thread(locate.perimeter_viewpoints, cloud, (p["x"], p["y"]), occ, 24, None, see)
+        except Exception as e:
+            log.exception("perimeter")
+            return f"perimeter failed: {type(e).__name__}: {e}", True
+        if not r:
+            return "no known floor in the map yet: map_image, then look_around and go_to the edge you can see", True
+        if isinstance(area, dict) and all(k in area for k in ("x0", "y0", "x1", "y1")):
+            x0, x1 = sorted((float(area["x0"]), float(area["x1"])))
+            y0, y1 = sorted((float(area["y0"]), float(area["y1"])))
+            r["viewpoints"] = [v for v in r["viewpoints"] if x0 <= v["x"] <= x1 and y0 <= v["y"] <= y1]
+            for n, v in enumerate(r["viewpoints"], 1):
+                v["n"] = n
+            r["area"] = [x0, y0, x1, y1]
+        t.planned = [{"x": v["x"], "y": v["y"]} for v in r["viewpoints"][:10]]
+        await self.event("viewpoints", viewpoints=_vps(t))
+        r["how"] = ("walk them in order: go_to(x, y, plan=<the rest>), face(yaw_deg=face_deg), camera_frames + "
+                    "rider_photo (camera_zoom on anything small), then the next. Turn +-60 deg (face) where a stretch "
+                    "is wide. A viewpoint with no path: skip it and say so. After the perimeter, the interior.")
+        return json.dumps(r)
+
+    async def tool_face(self, t: Task, yaw_deg: float | None = None, x: float | None = None, y: float | None = None):
+        if self.plan_only():
+            return "plan only mode: the dog does not turn", True
+        p = self.pose()
+        if x is not None and y is not None:
+            want = math.atan2(float(y) - p["y"], float(x) - p["x"])
+        elif yaw_deg is not None:
+            want = math.radians(float(yaw_deg))
+        else:
+            return "give yaw_deg (map heading, 0 = +x/east, 90 = +y/north) or x, y to face", True
+        if t.posed:
+            why = await self._restand(t)
+            if why:
+                return f"could not stand up before turning: {why}", True
+        for _ in range(4):
+            self.check()
+            err = math.remainder(want - self.pose()["yaw"], 2 * math.pi)
+            if abs(err) < math.radians(6):
+                break
+            step = max(-math.radians(90), min(math.radians(90), err))
+            r = await self.hub.request("agent_nudge", "agent_nudge_result", 15.0, dx=0.0, dy=0.0, dyaw=step)
+            self.check()
+            if not r or not r.get("ok"):
+                why = (r or {}).get("reason") or "no answer from the hub"
+                return json.dumps({"ok": False, "reason": why, "pose": _r(self.pose()),
+                                   "next": "too close to something to turn here: nudge(forward_m=-0.3) then face "
+                                           "again (clearance() shows where there is room)"}), True
+        q = self.pose()
+        return json.dumps({"ok": True, "facing_deg": round(math.degrees(q["yaw"])),
+                           "asked_deg": round(math.degrees(want)), "pose": _r(q)})
+
+    async def _frames_list(self, since=None, until=None, src=None, limit=400) -> list:
+        q = f"/memory/frames?limit={limit}" + (f"&since={since:.0f}" if since else "") + \
+            (f"&until={until:.0f}" if until else "") + (f"&src={src}" if src else "")
+        d = await self.hub.get_json(q, 8.0)
+        return (d or {}).get("frames") or [] if isinstance(d, dict) else []
+
+    async def _cam_view_estimate(self, t: Task, cam_id: str, hours: float = 12.0):
+        """Where an uncalibrated fixed camera looks: the dog's own pose at the times that camera saw a dog (its
+        events labelled dog / robot) = a point in its view. None when it never saw the dog."""
+        cache = t.__dict__.setdefault("_camview", {})
+        if cam_id in cache:
+            return cache[cam_id]
+        since = time.time() - hours * 3600
+        evs = [r for r in await self._frames_list(since=since, src=f"watch:{cam_id}", limit=300)
+               if any(w in f"{r.get('label') or ''} {r.get('desc') or ''}".lower() for w in ("dog", "robot"))]
+        pts = []
+        for e in evs[:12]:
+            ts = float(e.get("t") or 0)
+            near = [f for f in await self._frames_list(since=ts - 4, until=ts + 4, src="dog", limit=20)
+                    if f.get("x") is not None and f.get("pose_frame") == "odom"]
+            if near:
+                f = min(near, key=lambda f: abs(float(f.get("t") or 0) - ts))
+                pts.append((float(f["x"]), float(f["y"])))
+        out = None
+        if pts:
+            xs, ys = sorted(p[0] for p in pts), sorted(p[1] for p in pts)
+            out = {"x": round(xs[len(xs) // 2], 1), "y": round(ys[len(ys) // 2], 1), "n": len(pts),
+                   "spread_m": round(max(xs[-1] - xs[0], ys[-1] - ys[0]), 1),
+                   "how": "median dog pose when this camera saw the dog: a spot inside its view"}
+        cache[cam_id] = out
+        return out
+
+    async def tool_timeline(self, t: Task, text: str | None = None, camera: str | None = None,
+                            since_min: float = 120, until_min: float = 0, near: dict | None = None):
+        now = time.time()
+        since = now - 60.0 * max(1.0, min(7 * 1440.0, float(since_min or 120)))
+        until = now - 60.0 * max(0.0, float(until_min or 0))
+        text = (text or "").strip()
+        src = None
+        cam = (camera or "").strip()
+        if cam in ("dog",):
+            src = "dog"
+        elif cam in ("rider", "rider-back", "rider-front"):
+            src = cam
+        elif cam.startswith("rider-") and cam.endswith(("-back", "-front")):
+            src = "rider-" + cam.rsplit("-", 1)[1]
+        elif cam:
+            src = cam if cam.startswith("watch:") else f"watch:{cam}"
+        rows = []
+        if text:
+            r = await self.hub.request("memory_query", "memory_result", 10.0, text=text[:200], k=24, since=since,
+                                       until=until, **({"src": src} if src else {}))
+            hits = [h for h in ((r or {}).get("hits") or []) if isinstance(h, dict) and not h.get("place")]
+            hits = [h for h in hits if since <= float(h.get("t") or 0) <= until]
+            if hits:  # keep the clearly matching ones (CLIP scores are relative)
+                top = max(float(h.get("score") or 0) for h in hits)
+                hits = [h for h in hits if float(h.get("score") or 0) >= top - 0.03]
+            rows += hits
+            words = {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 2}
+            for e in await self._frames_list(since=since, until=until, src=src if (src or "").startswith("watch") else "watch"):
+                blob = f"{e.get('label') or ''} {e.get('desc') or ''}".lower()
+                if words & set(re.findall(r"[a-z]+", blob)) and not any(e.get("frame") == h.get("frame") for h in rows):
+                    rows.append(e)
+        else:
+            rows = await self._frames_list(since=since, until=until, src=src or "watch", limit=60)
+        if isinstance(near, dict) and "x" in near and "y" in near:
+            nx, ny, nr = float(near["x"]), float(near["y"]), float(near.get("r", 3.0))
+
+            def where(h):
+                g = h.get("ground") if isinstance(h.get("ground"), dict) and h["ground"].get("frame") == "odom" else None
+                return (g["x"], g["y"]) if g else ((h["x"], h["y"]) if h.get("x") is not None and not h.get("fixed") else None)
+            rows = [h for h in rows if (w := where(h)) is None or math.hypot(w[0] - nx, w[1] - ny) <= nr]
+        rows.sort(key=lambda h: float(h.get("t") or 0))
+        rows = rows[-30:]
+        if not rows:
+            return (f"nothing in memory or camera events between {_clock(since)} and {_clock(until)}"
+                    + (f" for '{text}'" if text else "") + (f" on {camera}" if camera else "") +
+                    ". Memory holds frames only while the dog moved and Watch events only when a rule/detector fired.")
+        out, content, cams = [], [], {}
+        names = {c["id"]: c.get("name") for c in (self.hub.state.get("cameras") or []) if isinstance(c, dict)}
+        for h in rows:
+            ts = float(h.get("t") or 0)
+            s_ = h.get("src") or "dog"
+            row = {"at": _clock(ts), "ago": _ago(now - ts), "frame": h.get("frame"), "camera": s_}
+            if h.get("label") or h.get("desc"):
+                row["what"] = " / ".join(str(v) for v in (h.get("label"), h.get("desc")) if v)
+            if h.get("fixed"):
+                cid = s_.split(":", 1)[1] if ":" in s_ else s_
+                row["camera"] = f"{names.get(cid) or h.get('camera') or cid} (fixed {cid})"
+                g = h.get("ground") if isinstance(h.get("ground"), dict) else None
+                if g and g.get("frame") == "odom":
+                    row["thing_at"] = {"x": g["x"], "y": g["y"]}
+                else:
+                    if cid not in cams:
+                        cams[cid] = await self._cam_view_estimate(t, cid)
+                    if cams[cid]:
+                        row["camera_view_near"] = {"x": cams[cid]["x"], "y": cams[cid]["y"]}
+            elif h.get("x") is not None:
+                row["dog_at"] = {"x": h["x"], "y": h["y"], "facing_deg": round(math.degrees(float(h.get("yaw") or 0)))}
+            if h.get("score") is not None:
+                row["score"] = h["score"]
+            out.append(row)
+        # images: the newest 4 (memory frames, labelled MEMORY)
+        for h in [h for h in rows if h.get("frame") is not None][-4:]:
+            j = await self.hub.get_bytes(f"/memory/frame/{h['frame']}.jpg", 4.0)
+            if not j:
+                continue
+            j = resize_jpeg(j, 768, quality=85)
+            pose = None
+            if not h.get("fixed") and h.get("x") is not None and h.get("pose_frame") == "odom":
+                pose = {"x": float(h["x"]), "y": float(h["y"]), "yaw": float(h.get("yaw") or 0.0)}
+            await self._shown(t, j, pose, live=False, src="memory", fid=int(h["frame"]), taken=float(h.get("t") or 0))
+            content += [{"type": "text", "text": self._frame_note(t, int(h["frame"])) + f" ({h.get('src') or 'dog'})"},
+                        img_block(j)]
+        head = {"window": [_clock(since), _clock(until)], "query": text or None, "camera": camera or None,
+                "n": len(out), "sightings_oldest_first": out,
+                "read": "MEMORY, not now. dog_at = where the dog (its camera) was; thing_at = a calibrated camera's "
+                        "ground point; camera_view_near = a spot inside an uncalibrated camera's view (from when it "
+                        "saw the dog). A gap in time = nobody looked, not proof nothing happened."}
+        if cams:
+            head["camera_views"] = {k: v for k, v in cams.items()}
+        return [{"type": "text", "text": json.dumps(head, default=str)}] + content
 
     # grounding -------------------------------------------------------------------------------------------
     async def _occ(self):
@@ -1349,6 +1739,10 @@ class Agent:
             le = c.get("last_event")
             if le and isinstance(le.get("ts"), (int, float)):
                 le["ago"] = _ago(time.time() - float(le.pop("ts")))
+            if not c.get("calibrated") and c.get("kind") != "phone":
+                est = await self._cam_view_estimate(t, c["id"])
+                if est:
+                    c["view_near_estimate"] = est
         return json.dumps({"cameras": out, "frame": "odom (same as map_image); heading 0 = +x, CCW; N = +y"})
 
     async def tool_camera_view(self, t: Task, camera_id: str | None = None):
@@ -1436,6 +1830,108 @@ class Agent:
         if st >= 400:
             return None, f"Watch refused ({st}): {d if isinstance(d, str) else json.dumps(d)[:300]}"
         return d, None
+
+    async def tool_say(self, t: Task, text: str):
+        text = " ".join(str(text or "").split())[:200]
+        if not text:
+            return "empty text", True
+        st, d = await self.hub.http_json("POST", "/rider/say", {"text": text, "from": "agent"})
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st in (401, 403):
+            return "the hub refused: the agent is not paired (pairing code)", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if not isinstance(d, dict) or not d.get("riders"):
+            return "no rider phone"
+        return f"said on {d['riders']} rider phone(s): {text!r}"
+
+    async def tool_rider_photo(self, t: Task, lens: str | None = None):
+        body = {"lens": lens} if lens else {}
+        st, d = await self.hub.http_json("POST", "/rider/photo", body, timeout=25.0)
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400 or not isinstance(d, dict):
+            return f"hub refused ({st}): {d}", True
+        if not d.get("ok"):
+            err = str(d.get("error") or "no photo")
+            if "lens" in err:  # 12-12: "this phone has no tele lens" twice; the call was wasted both times
+                err += ". Use rider_photo() (default lens) and camera_zoom on the 4K still, or rider_zoom for far detail."
+            return err, True
+        full = await self.hub.get_bytes(d["url"], 15.0)
+        if not full:
+            return "the photo was taken but could not be fetched from the hub", True
+        cams = [c for c in await self._cameras() if c.get("kind") == "phone"]
+        pos = "front" if d.get("lens") == "front" else "back"
+        cam = next((c for c in cams if c["id"].endswith("-" + pos) or c["id"].endswith("-" + str(d.get("lens")))),
+                   cams[0] if cams else
+                   {"id": "rider", "name": "rider phone"})
+        fid, view = await self._ext_shown(t, full, cam, src="rider_photo")
+        info = {"frame_id": fid, "camera": cam.get("id"), "lens": d.get("lens"), "w": d.get("w"), "h": d.get("h")}
+        if d.get("depth_m") is not None:
+            info["depth_center_m"] = d["depth_m"]
+        return [img_block(view), {"type": "text", "text": self._frame_note(t, fid) + " rider phone 4K still "
+                                  + json.dumps(info) + " (camera_zoom crops the full resolution)"}]
+
+    async def tool_rider_stream(self, t: Task, resolution: str, lens: str | None = None):
+        body = {"resolution": resolution}
+        if lens:
+            body["lens"] = lens
+        st, d = await self.hub.http_json("POST", "/rider/stream", body)
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400 or not isinstance(d, dict):
+            return f"hub refused ({st}): {d}", True
+        if not d.get("riders"):
+            return "no rider phone"
+        return f"rider stream top step set to {resolution}" + (f", lens {lens}" if lens else "") + \
+            " (it steps down by itself on weak WiFi)"
+
+    async def tool_rider_lens(self, t: Task, lens: str):
+        st, d = await self.hub.http_json("POST", "/rider/lens", {"lens": lens})
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400 or not isinstance(d, dict):
+            return f"hub refused ({st}): {d}", True
+        if not d.get("riders"):
+            return "no rider phone"
+        return f"rider forward lens set to {lens} (takes ~1 s)"
+
+    async def tool_rider_zoom(self, t: Task, factor: float, x: float | None = None, y: float | None = None):
+        body = {"factor": factor}
+        if x is not None and y is not None:
+            body.update(x=x, y=y)
+        st, d = await self.hub.http_json("POST", "/rider/zoom", body)
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400 or not isinstance(d, dict):
+            return f"hub refused ({st}): {d}", True
+        if not d.get("riders"):
+            return "no rider phone"
+        return f"rider forward camera zooming to {factor:g}x" + (f" centred on ({x:.2f}, {y:.2f})" if x is not None and y is not None else "") + " (camera_view in ~1 s to see it)"
+
+    async def tool_heard(self, t: Task, since_s: float = 60):
+        since = max(1.0, min(float(since_s), 3600.0))
+        st, d = await self.hub.http_json("GET", f"/rider/heard?since_s={since:.0f}")
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404 or not isinstance(d, dict):
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400:
+            return f"hub refused ({st})", True
+        now = time.time()
+        lines = [f"{now - h['ts']:.0f} s ago ({h.get('rider')}): {h.get('text')}" for h in d.get("heard") or []]
+        if not lines:
+            return "no rider phone" if not d.get("riders") else f"nothing heard in the last {since:.0f} s"
+        return "\n".join(lines[-20:])
 
     @staticmethod
     def _rule_out(r: dict) -> dict:
@@ -1535,6 +2031,15 @@ def _with_note(res, note):
     return res + "\n" + extra
 
 
+def _append(res, text: str):
+    """Add a line to a tool result (str, (str, err) or content list)."""
+    if isinstance(res, tuple):
+        return (_append(res[0], text), *res[1:])
+    if isinstance(res, list):
+        return res + [{"type": "text", "text": text}]
+    return res + "\n" + text
+
+
 def _app_fid(fid):
     """Frame id for the app: memory ids only (local negative ids have no /memory/frame URL)."""
     return fid if isinstance(fid, int) and fid > 0 else None
@@ -1623,6 +2128,21 @@ def _route_out(rc: dict) -> dict:
     """route_check for Claude: the numbers and the leg ends, not the resampled path."""
     return {k: rc[k] for k in ("path_m", "straight_m", "detour", "unknown_frac", "straight_blocked", "suspect")} | \
         {"legs": [{"x": g["x"], "y": g["y"], "why": g["why"]} for g in rc["legs"][:8]]}
+
+
+def _cost(u: dict) -> float:
+    return sum(PRICE[k] * (u.get(k) or 0) for k in PRICE) / 1e6
+
+
+WIDE_RE = re.compile(r"at most ([0-9.]+) m wide")
+
+
+def _planner_width(reason) -> float | None:
+    m = WIDE_RE.search(str(reason or ""))
+    try:
+        return float(m.group(1)) if m else None
+    except ValueError:
+        return None
 
 
 def _plen(path) -> float:

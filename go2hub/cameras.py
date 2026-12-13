@@ -7,9 +7,11 @@ a separate process) show in the cockpit and the app next to the dog camera. Clie
 - `GET /cameras` -> {"cameras": [info]}; state.cameras = the same list. info = {id, name, kind, live, fps, w, h,
   calibrated, last_event?}; live = a frame in the last 5 s; fps = measured incoming rate (registered rate until
   measured).
-- `GET /cameras/{id}/video.mjpeg?max_w=1280&fps=10`: multipart JPEG, boundary `go2frame` like /video.mjpeg.
-  Downscaling runs in a worker thread, once per (frame, width) however many clients watch.
-- `GET /cameras/{id}/snapshot.jpg`: latest JPEG. `GET /cameras/{id}/events/{event_id}.jpg`: the event snapshot,
+- `GET /cameras/{id}/video.mjpeg[?max_w=&fps=]`: multipart JPEG, boundary `go2frame` like /video.mjpeg. No cap by
+  default (30 fps everywhere, full resolution): every frame at the source size; `max_w` / `fps` only
+  when a client asks (a PiP). A slow client gets the newest frame, never a backlog. Downscaling runs in a worker
+  thread, once per (frame, width) however many clients watch; a frame already <= max_w is never re-encoded.
+- `GET /cameras/{id}/snapshot.jpg[?max_w=480]`: latest JPEG (scaled down when max_w is given). `GET /cameras/{id}/events/{event_id}.jpg`: the event snapshot,
   fetched from the camera process (`source_snapshot` path on the source's host) and cached.
 - `events_url` (a WS): every message `{"t":"camera_event", ...}` is relayed to all hub WS clients and kept as the
   camera's `last_event` (without "t").
@@ -43,6 +45,19 @@ def _loopback(req) -> bool:
         return ipaddress.ip_address((req.remote or "").split("%")[0]).is_loopback
     except ValueError:
         return False
+
+
+def jpeg_width(jpg: bytes) -> int | None:
+    """Width from the JPEG SOF header (no decode)."""
+    i, n = 2, len(jpg)
+    while i + 9 < n:
+        if jpg[i] != 0xFF:
+            return None
+        m = jpg[i + 1]
+        if m in (0xC0, 0xC1, 0xC2):
+            return int.from_bytes(jpg[i + 7:i + 9], "big")
+        i += 2 + int.from_bytes(jpg[i + 2:i + 4], "big")
+    return None
 
 
 def scale_jpeg(jpg: bytes, max_w: int) -> bytes:
@@ -105,11 +120,23 @@ class Camera:
 
     async def scaled_jpeg(self, max_w: int) -> bytes:
         seq, jpg = self.seq, self.jpg
+        if max_w <= 0 or (jpeg_width(jpg) or 1 << 30) <= max_w:
+            return jpg  # already small enough: the source JPEG as is
         hit = self.scaled.get(max_w)
         if hit and hit[0] == seq:
-            return hit[1]
-        out = await asyncio.to_thread(scale_jpeg, jpg, max_w)
-        self.scaled[max_w] = (seq, out)
+            r = hit[1]
+            return await r if isinstance(r, asyncio.Future) else r
+        fut = asyncio.get_running_loop().create_future()  # concurrent clients share one encode
+        self.scaled[max_w] = (seq, fut)
+        try:
+            out = await asyncio.to_thread(scale_jpeg, jpg, max_w)
+        except Exception as e:
+            fut.set_exception(e)
+            fut.exception()
+            raise
+        fut.set_result(out)
+        if self.scaled.get(max_w, (None, None))[1] is fut:
+            self.scaled[max_w] = (seq, out)
         if len(self.scaled) > 8:
             self.scaled.pop(next(iter(self.scaled)))
         return out
@@ -173,6 +200,17 @@ class Cameras:
             cam.tasks.append(asyncio.create_task(self._events(cam)))
         log.info("camera %s registered: %s (%s)", cid, info["name"], src)
         return True, cam.info()
+
+    def register_push(self, info: dict) -> Camera:
+        """A camera whose frames are pushed in (rider phone over the hub WS, go2hub/rider.py): no puller task."""
+        cam = Camera(info)
+        old = self.cams.get(cam.id)
+        if old:
+            for t in old.tasks:
+                t.cancel()
+        self.cams[cam.id] = cam
+        log.info("camera %s registered (push): %s", cam.id, info.get("name"))
+        return cam
 
     def unregister(self, cid: str) -> bool:
         cam = self.cams.pop(cid, None)
@@ -254,6 +292,38 @@ class Cameras:
                 out[k] = ev[k]
         cam.last_event = {k: v for k, v in out.items() if k != "t"}
         self.hub._broadcast(out)
+        mem = getattr(self.hub, "memory", None)
+        if mem is not None and eid in cam.event_src:  # spatial memory: "where did I last see the cat" from any camera
+            asyncio.get_running_loop().create_task(self._remember(mem, cam, eid, out))
+
+    async def _remember(self, mem, cam: Camera, eid: str, ev: dict) -> None:
+        try:
+            jpg = await self.event_jpeg(cam, eid)
+            if jpg:
+                await mem.add_fixed(jpg, cam.info(), ev)
+        except Exception:
+            log.debug("camera event into memory failed", exc_info=True)
+
+    async def event_jpeg(self, cam: Camera, eid: str) -> bytes | None:
+        """An event's snapshot (cached 20; fetched from the camera process once). None = gone / unreachable."""
+        if eid in cam.event_jpgs:
+            return cam.event_jpgs[eid]
+        path = cam.event_src.get(eid)
+        if not path or not path.startswith("/"):
+            return None
+        p = urlsplit(cam.info_in["source_url"])
+        try:
+            async with self._sess().get(f"{p.scheme}://{p.netloc}{path}",
+                                        timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status != 200:
+                    return None
+                body = await r.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        cam.event_jpgs[eid] = body
+        while len(cam.event_jpgs) > 20:
+            cam.event_jpgs.pop(next(iter(cam.event_jpgs)))
+        return body
 
     # HTTP ----------------------------------------------------------------------------------------------
     def routes(self) -> list:
@@ -336,35 +406,30 @@ class Cameras:
         cam = self._cam(req)
         if cam.jpg is None:
             return web.Response(status=503, text="no frame yet")
-        return web.Response(body=cam.jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        try:
+            max_w = int(req.query.get("max_w", 0))
+        except ValueError:
+            max_w = 0
+        body = await cam.scaled_jpeg(max_w) if 64 <= max_w < 4096 else cam.jpg
+        return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     async def h_event_jpg(self, req):
         cam = self._cam(req)
         eid = req.match_info["event"]
-        if eid in cam.event_jpgs:
-            return web.Response(body=cam.event_jpgs[eid], content_type="image/jpeg")
-        path = cam.event_src.get(eid)
-        if not path or not path.startswith("/"):
+        if eid not in cam.event_jpgs and not str(cam.event_src.get(eid) or "").startswith("/"):
             raise web.HTTPNotFound(text="no such event")
-        p = urlsplit(cam.info_in["source_url"])
-        try:
-            async with self._sess().get(f"{p.scheme}://{p.netloc}{path}",
-                                        timeout=aiohttp.ClientTimeout(total=5)) as r:
-                if r.status != 200:
-                    raise web.HTTPNotFound(text="event snapshot gone")
-                body = await r.read()
-        except aiohttp.ClientError:
-            raise web.HTTPBadGateway(text="camera not reachable")
-        cam.event_jpgs[eid] = body
-        while len(cam.event_jpgs) > 20:
-            cam.event_jpgs.pop(next(iter(cam.event_jpgs)))
+        body = await self.event_jpeg(cam, eid)
+        if body is None:
+            raise web.HTTPBadGateway(text="camera not reachable or snapshot gone")
         return web.Response(body=body, content_type="image/jpeg")
 
     async def h_mjpeg(self, req):
         cam = self._cam(req)
         try:
-            max_w = max(64, min(int(req.query.get("max_w", 1280)), 4096))
-            fps_cap = max(0.5, min(float(req.query.get("fps", 10)), 30.0))
+            max_w = int(req.query.get("max_w", 0))  # 0 = full size
+            max_w = 0 if max_w <= 0 else max(64, max_w)
+            fps_cap = float(req.query.get("fps", 0))  # 0 = every frame
+            fps_cap = 0.0 if fps_cap <= 0 else max(0.5, fps_cap)
         except ValueError:
             raise web.HTTPBadRequest(text="max_w / fps must be numbers")
         resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=go2frame",
@@ -377,7 +442,7 @@ class Cameras:
             while True:
                 async with cam.cond:
                     await cam.cond.wait_for(lambda: cam.jpg is not None and cam.seq != seq)
-                if time.monotonic() - last < 1.0 / fps_cap - 0.005:
+                if fps_cap and time.monotonic() - last < 1.0 / fps_cap - 0.005:
                     seq = cam.seq  # skip this frame (rate cap)
                     continue
                 seq, last = cam.seq, time.monotonic()

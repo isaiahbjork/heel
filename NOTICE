@@ -26,6 +26,16 @@ Unitree Go2 model (MuJoCo Menagerie unitree_go2)
   Decimated copies of the visual meshes, built by go2hub/web/models/build_go2.py, in go2hub/web/models/go2/
   (go2.glb, per-body OBJ, go2.mtl, rig.json) and ios/Resources/Go2Model/.
 
+FluidAudio 0.18.3 (FluidInference/FluidAudio)
+  https://github.com/FluidInference/FluidAudio
+  Apache License, Version 2.0. Swift package dependency of the iOS app (Rider mode voice), fetched by Xcode;
+  not vendored.
+
+Kokoro-82M text-to-speech model (hexgrad/Kokoro-82M; Core ML conversion FluidInference/kokoro-82m-coreml)
+  https://huggingface.co/hexgrad/Kokoro-82M
+  https://huggingface.co/FluidInference/kokoro-82m-coreml
+  Apache License, Version 2.0. Downloaded by FluidAudio on first use; not included in this repository.
+
 AprilTag tag36h11 pattern
   https://github.com/AprilRobotics/apriltag-imgs
   Copyright AprilRobotics. BSD 2-Clause License.

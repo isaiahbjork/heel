@@ -79,8 +79,8 @@ h2 { font-size: var(--type-label-size); line-height: var(--type-label-line); fon
 .grid {
   display: grid; gap: var(--layout-inset-gap);
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  grid-template-rows: minmax(280px, 1fr) auto;
-  grid-template-areas: "video lidar" "controls estop";
+  grid-template-rows: minmax(320px, 1fr) auto auto;
+  grid-template-areas: "video lidar" "strip lidar" "controls estop";
   flex: 1;
   padding: 0 var(--layout-content-pad-desktop) var(--layout-content-pad-desktop);
   align-items: stretch;
@@ -92,8 +92,6 @@ h2 { font-size: var(--type-label-size); line-height: var(--type-label-line); fon
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: calc(var(--space) * 3); padding: calc(var(--space) * 3) var(--layout-card-inset); }
 .card-head > div:first-child { display: flex; flex-direction: column; min-width: 0; }
 
-.video-col { grid-area: video; display: flex; flex-direction: column; gap: var(--layout-inset-gap); min-width: 0; min-height: 0; }
-.video-col > .video-card { flex: 1 1 auto; min-height: 240px; }
 .video-card { grid-area: video; position: relative; background: var(--bg-scrim); }
 .video-card img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }
 .video-card .empty {
@@ -248,12 +246,17 @@ dialog input {
   .alert-actions { width: 100%; }
   .alert-actions .btn { flex: 1 1 0; }
   .stats { flex-basis: 100%; order: 3; gap: calc(var(--space) * 2) calc(var(--space) * 4); }
-  .grid {
+  .grid, .grid.lidar-staged {
     grid-template-columns: minmax(0, 1fr); grid-template-rows: none; flex: none;
-    grid-template-areas: "video" "lidar" "controls" "estop";
+    grid-template-areas: "video" "strip" "lidar" "controls" "estop";
     padding: 0 var(--layout-content-pad-mobile) calc(var(--layout-content-pad-mobile) + env(safe-area-inset-bottom));
   }
   .video-card { aspect-ratio: 16 / 9; }
+  .grid.lidar-staged .video-card { aspect-ratio: auto; height: 300px; }
+  .grid.lidar-staged .lidar { height: 420px; }
+  .cam-strip { grid-auto-columns: 160px; }
+  #lidarStageBtn { display: none; }
+  .sheet { width: 100vw; border-left: 0; border-radius: 0; }
   .lidar { flex: none; height: 300px; }
   .ctl { grid-template-columns: minmax(0, 1fr); gap: var(--layout-card-gap); }
   .btn.sm { height: var(--layout-touch-target); }
@@ -308,8 +311,11 @@ dialog input {
 .map-bar .seg { flex: none; width: auto; }
 
 /* external cameras (PROTOCOL.md "External cameras (contract v1)"): source switcher + event boxes on the live view */
-.cam-seg { position: absolute; left: calc(var(--space) * 3); top: calc(var(--space) * 3); max-width: calc(100% - var(--space) * 6); overflow-x: auto; opacity: 0.92; }
 .cam-boxes { position: absolute; inset: 0; pointer-events: none; }
+.audio-bar { position: absolute; right: calc(var(--space) * 3); top: calc(var(--space) * 3); display: flex; gap: calc(var(--space) * 2); }
+.audio-bar .btn { background: var(--bg-scrim); color: var(--text-on-scrim); border-color: transparent; opacity: 0.92; }
+.audio-bar .btn[aria-pressed="true"] { background: var(--success-bg); color: var(--success-fg); border-color: var(--success-border); opacity: 1; }
+.audio-bar .btn.talking[aria-pressed="true"] { background: var(--critical-bg); color: var(--critical-fg); border-color: var(--critical-border); }
 .cam-box {
   position: absolute; border: 2px solid var(--warning-fg); border-radius: var(--radius-xs);
   box-shadow: 0 0 0 1px var(--bg-scrim);
@@ -321,17 +327,118 @@ dialog input {
   overflow: hidden; text-overflow: ellipsis;
 }
 
-/* Watch rules (contract v1.1): standing orders under the camera view */
+/* Camera strip: a live tile for every source not on the main view (snapshot.jpg once a second, thumb size). */
+.cam-strip {
+  grid-area: strip; display: grid; gap: calc(var(--space) * 2);
+  grid-auto-flow: column; grid-auto-columns: minmax(128px, 232px); /* one row: 7 tiles still fit at 1440 */
+  overflow-x: auto; overscroll-behavior-x: contain;
+}
+.tile {
+  position: relative; aspect-ratio: 16 / 9; min-width: 0; padding: 0; overflow: hidden; cursor: pointer;
+  border: 1px solid var(--border-hairline); border-radius: var(--radius-md); background: var(--bg-scrim);
+  color: var(--text-on-scrim); font: inherit;
+  transition: border-color var(--duration-fast) var(--ease), opacity var(--duration-fast) var(--ease);
+}
+.tile:hover { border-color: var(--border-strong); }
+.tile:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.tile .tile-empty {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: var(--type-caption-size); line-height: var(--type-caption-line); opacity: 0.7;
+}
+.tile .tile-label {
+  position: absolute; left: calc(var(--space) * 1.5); bottom: calc(var(--space) * 1.5); max-width: calc(100% - var(--space) * 3);
+  display: inline-flex; align-items: center; gap: calc(var(--space) * 1.5);
+  padding: 2px calc(var(--space) * 2); border-radius: var(--radius-pill); background: var(--bg-scrim); opacity: 0.88;
+  font-size: var(--type-caption-size); line-height: var(--type-caption-line); font-weight: 500; white-space: nowrap;
+}
+.tile .tile-label span { overflow: hidden; text-overflow: ellipsis; }
+.tile .tile-kind {
+  position: absolute; right: calc(var(--space) * 1.5); top: calc(var(--space) * 1.5);
+  padding: 0 calc(var(--space) * 1.5); border-radius: var(--radius-pill); background: var(--bg-scrim); opacity: 0.8;
+  font-size: var(--type-caption-size); line-height: 18px;
+}
+.tile[data-live="true"] .dot { background: var(--success-fg); }
+.tile[data-live="false"] .dot { background: var(--critical-fg); }
+.tile.lidar-tile { background: var(--bg-sunken); color: var(--text-primary); border-color: var(--border-hairline); }
+.tile.lidar-tile .tile-label { background: var(--bg-raised); color: var(--text-primary); }
+
+/* LiDAR on the main view: the two cards trade grid areas. The camera card then sits in the side slot. */
+.grid.lidar-staged .lidar-card { grid-area: video; }
+.grid.lidar-staged .video-card { grid-area: lidar; }
+.grid.lidar-staged { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.stage-back {
+  position: absolute; inset: 0; width: 100%; border: 0; background: transparent; cursor: pointer; padding: 0;
+}
+.stage-back:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.stage-back { color: transparent; font-size: 0; }
+
+/* Rider phone on the main view: lens + top stream step */
+.rider-bar {
+  position: absolute; right: calc(var(--space) * 3); bottom: calc(var(--space) * 3);
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: calc(var(--space) * 2); max-width: calc(100% - 200px);
+}
+.seg.scrim { background: var(--bg-scrim); border-color: transparent; opacity: 0.92; }
+.seg.scrim button { color: var(--text-on-scrim); opacity: 0.75; }
+.seg.scrim button[aria-checked="true"] { background: var(--bg-raised); color: var(--text-primary); opacity: 1; }
+.seg.scrim button:disabled { opacity: 0.4; cursor: default; }
+
+/* Watch: slide-over sheet from the right (rules + reports) */
+.btn .count {
+  display: inline-block; margin-left: calc(var(--space) * 2); padding: 0 calc(var(--space) * 1.5); min-width: 20px;
+  border-radius: var(--radius-pill); background: var(--success-bg); color: var(--success-fg); border: 1px solid var(--success-border);
+  font-size: var(--type-caption-size); line-height: 18px; text-align: center;
+}
+.safety { z-index: 42; }
+@media (min-width: 1024px) { .safety { position: relative; } }
+.sheet-scrim { position: fixed; inset: 0; z-index: 40; background: var(--bg-scrim); opacity: 0.35; }
+.sheet {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 41; width: min(460px, 100vw);
+  display: flex; flex-direction: column; background: var(--bg-raised); color: var(--text-primary);
+  border: 1px solid var(--border-hairline); border-right: 0; border-radius: var(--radius-md) 0 0 var(--radius-md); box-shadow: var(--shadow-overlay);
+  transform: translateX(100%); visibility: hidden;
+  transition: transform var(--duration-slow) var(--ease), visibility 0s linear var(--duration-slow);
+}
+.sheet.open { transform: none; visibility: visible; transition: transform var(--duration-slow) var(--ease), visibility 0s; }
+.sheet-head {
+  display: flex; justify-content: space-between; align-items: center; gap: calc(var(--space) * 3);
+  padding: calc(var(--space) * 4) var(--layout-card-inset); border-bottom: 1px solid var(--border-hairline);
+}
+.sheet-head > div { display: flex; flex-direction: column; min-width: 0; }
+.sheet-head h2 { font-size: var(--type-heading-size); line-height: var(--type-heading-line); }
+.sheet-body { flex: 1; overflow-y: auto; padding-bottom: calc(var(--space) * 6); }
+.section-title {
+  margin: 0; padding: calc(var(--space) * 4) var(--layout-card-inset) calc(var(--space) * 1);
+  font-size: var(--type-caption-size); line-height: var(--type-caption-line); font-weight: 500; color: var(--text-secondary);
+}
+
+/* Watch rules (contract v1.1) */
 .rules { list-style: none; margin: 0; padding: 0 var(--layout-card-inset); display: flex; flex-direction: column; }
-.rules li { display: flex; align-items: center; gap: calc(var(--space) * 3); padding: calc(var(--space) * 2) 0; border-top: 1px solid var(--border-hairline); min-width: 0; }
+.rules li { display: flex; align-items: center; gap: calc(var(--space) * 2); padding: calc(var(--space) * 3) 0; border-top: 1px solid var(--border-hairline); min-width: 0; }
 .rules li:first-child { border-top: 0; }
-.rules .rule-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.rules .rule-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rules .rule-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rules .rule-text { overflow-wrap: anywhere; }
 .rules li[data-active="false"] .rule-text { color: var(--text-tertiary); }
-.rules .empty-row { color: var(--text-secondary); font-size: var(--type-caption-size); }
-.rule-add { display: flex; gap: calc(var(--space) * 2); padding: calc(var(--space) * 3) var(--layout-card-inset) calc(var(--space) * 4); }
+.rules .empty-row, .reports .empty-row { color: var(--text-secondary); font-size: var(--type-caption-size); line-height: var(--type-caption-line); }
+.rule-add { display: flex; gap: calc(var(--space) * 2); padding: calc(var(--space) * 2) var(--layout-card-inset) calc(var(--space) * 2); }
 .rule-add input {
   flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 calc(var(--space) * 3); border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong); background: var(--bg-sunken); color: var(--text-primary); font: inherit;
 }
 .rule-add input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* Reports (ws/go2reports): newest first, PDF opens in a new tab */
+.reports { list-style: none; margin: 0; padding: 0 var(--layout-card-inset); display: flex; flex-direction: column; }
+.reports li { border-top: 1px solid var(--border-hairline); }
+.reports li:first-child { border-top: 0; }
+.reports a {
+  display: flex; align-items: center; gap: calc(var(--space) * 3); padding: calc(var(--space) * 2.5) 0; min-width: 0;
+  color: inherit; text-decoration: none; border-radius: var(--radius-xs);
+}
+.reports a:hover .report-title { text-decoration: underline; }
+.reports a:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.reports .thumb { width: 64px; height: 40px; flex: none; border-radius: var(--radius-xs); background: var(--bg-sunken); object-fit: cover; }
+.reports .report-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.reports .report-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.reports .report-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reports .pdf { flex: none; color: var(--text-secondary); font-size: var(--type-caption-size); }

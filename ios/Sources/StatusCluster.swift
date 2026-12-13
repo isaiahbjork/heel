@@ -107,6 +107,8 @@ struct DriverChip: View {
     @Environment(HubClient.self) private var hub
     /// Drive screen: the chip says what a stick touch does. Elsewhere just who drives.
     var sticks = true
+    /// Drive: nothing when idle; only when someone else / DimOS drives or pairing is needed.
+    var quiet = false
 
     var body: some View {
         if hub.isConnected && !hub.state.fallen {
@@ -127,7 +129,9 @@ struct DriverChip: View {
     }
 
     @ViewBuilder private var label: some View {
-        if hub.isController {
+        if quiet && hub.anotherController != "DimOS" {
+            EmptyView()
+        } else if hub.isController {
             chip(icon: "person.fill", text: "You drive", tone: .success)
         } else if hub.anotherController == "DimOS" {
             chip(icon: "point.topleft.down.to.point.bottomright.curvepath", text: sticks ? "DimOS drives · touch a stick to take over" : "DimOS drives", tone: .warning)
@@ -189,23 +193,27 @@ struct TightToggle: View {
     }
 }
 
-/// Short notice from the hub client (e.g. "You took over. DimOS stopped."), top centre for 2.5 s.
+/// Short alert from the hub client (takeover, rule fired, report ready, link, controller, zoom), top centre; fades.
 struct ToastOverlay: View {
     @Environment(HubClient.self) private var hub
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
             VStack {
-                if let t = hub.toast, ctx.date.timeIntervalSince(t.at) < 2.5 {
-                    HStack(spacing: DS.Space.s2) {
-                        Image(systemName: "hand.raised.fill").font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Tok.warningFg)
-                        Text(t.text).font(TypeScale.heading).foregroundStyle(Tok.textPrimary)
+                if let t = hub.toast, ctx.date.timeIntervalSince(t.at) < t.dur {
+                    // Hugs its text (short alerts stay small); long text truncates at 240 pt.
+                    HStack(spacing: DS.Space.s1 + 2) {
+                        Image(systemName: t.icon).font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(t.tone == .neutral ? Tok.textSecondary : t.tone.fg)
+                        Text(t.text).font(TypeScale.label).foregroundStyle(Tok.textPrimary)
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(maxWidth: 240)
                     }
-                    .padding(.horizontal, DS.Space.s4)
-                    .frame(height: 44)
+                    .padding(.horizontal, DS.Space.s3)
+                    .frame(height: 30)
+                    .fixedSize()
                     .glassPanel(Capsule())
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.opacity)
                     .accessibilityAddTraits(.isStaticText)
                 }
                 Spacer(minLength: 0)

@@ -150,9 +150,11 @@ def test_search_finds_orange_box_behind_wall():
             assert kw["model"] == "claude-opus-5-5" and kw["thinking"]["type"] == "adaptive"
             assert kw["output_config"] == {"effort": "medium"}
             assert kw["system"][0]["cache_control"] == {"type": "ephemeral"}
-            assert {t["name"] for t in kw["tools"]} == {"map_image", "camera_frames", "look_around", "go_to",
-                                                        "memory_search", "tag_place", "places", "detect", "stop", "locate", "camera_zoom", "pose", "tilt", "clearance", "nudge",
-                                                        "report"}
+            from go2agent.tools import TOOL_NAMES
+            assert [t["name"] for t in kw["tools"]] == TOOL_NAMES  # every tool, stable order (prompt cache)
+            assert {"map_image", "camera_frames", "look_around", "go_to", "memory_search", "tag_place", "places",
+                    "detect", "stop", "locate", "camera_zoom", "pose", "tilt", "clearance", "nudge", "report",
+                    "set_tight", "gap_check", "perimeter", "face", "timeline"} <= set(TOOL_NAMES)
             # images went in as base64 blocks inside tool results
             imgs = [b for m in fc.calls[-1]["messages"] if m["role"] == "user" and isinstance(m["content"], list)
                     for res in m["content"] if isinstance(res, dict) and res.get("type") == "tool_result"

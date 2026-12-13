@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// External fixed cameras the hub relays (contract "External cameras (contract v1)", docs/PROTOCOL.md).
@@ -13,6 +14,12 @@ nonisolated struct ExternalCamera: Decodable, Equatable, Identifiable, Sendable 
     var w: Int?, h: Int?
     var calibrated = false
     var lastEvent: CameraEvent?
+    /// Rider phone cameras (meta): "back" (forward view, lens wide/ultrawide/tele) or "front" (backward view).
+    var position: String?
+    var lens: String?
+    /// Rider back camera zoom (1 = none, 0.5 = ultrawide) and the part of the full frame it streams (0..1).
+    var zoom: Double?
+    var crop: CGRect?
 
     init(id: String, name: String, live: Bool) { self.id = id; self.name = name; self.live = live }
 
@@ -31,8 +38,17 @@ nonisolated struct ExternalCamera: Decodable, Equatable, Identifiable, Sendable 
         h = c.cnum(.h).map { Int($0) }
         calibrated = (try? c.decodeIfPresent(Bool.self, forKey: .calibrated)) ?? false
         lastEvent = try? c.decodeIfPresent(CameraEvent.self, forKey: .last_event)
+        if let m = try? c.decodeIfPresent(Meta.self, forKey: .meta) { position = m.position; lens = m.lens; zoom = m.zoom
+            if let c = m.crop { crop = CGRect(x: c.x, y: c.y, width: c.w, height: c.h) } }
     }
-    enum K: String, CodingKey { case id, name, kind, live, fps, w, h, calibrated, last_event }
+    enum K: String, CodingKey { case id, name, kind, live, fps, w, h, calibrated, last_event, meta }
+    private struct Meta: Decodable {
+        var position: String?, lens: String?, zoom: Double?, crop: Crop?
+        struct Crop: Decodable { var x, y, w, h: Double }
+    }
+
+    /// A rider phone's forward camera: its lens can be switched remotely.
+    var isRiderBack: Bool { kind == "phone" && position == "back" }
 
     /// The name as a tile title: "Side yard" -> "Side yard camera" (no double "camera").
     var title: String { name.localizedCaseInsensitiveContains("camera") ? name : "\(name) camera" }
@@ -40,6 +56,12 @@ nonisolated struct ExternalCamera: Decodable, Equatable, Identifiable, Sendable 
 
 /// One detection from a camera, relayed by the hub over the WS (`{"t":"camera_event", ...}`).
 /// Not drawn yet; a later step draws `box` on the camera view and `ground` as a pin on the map.
+/// A dog mic or speaker (state.audio_sources / audio_sinks, PROTOCOL.md "Dog audio (v1)").
+nonisolated struct AudioDevice: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    var name: String?
+}
+
 nonisolated struct CameraEvent: Decodable, Equatable, Identifiable, Sendable {
     struct Ground: Equatable, Sendable {
         var x: Double, y: Double
@@ -136,6 +158,9 @@ nonisolated enum CameraPaths {
         allowed.remove(charactersIn: "/?#%")
         return id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
     }
-    static func video(_ id: String, maxW: Int = 1280, fps: Int = 10) -> String { "/cameras/\(seg(id))/video.mjpeg?max_w=\(maxW)&fps=\(fps)" }
+    /// Full size, every frame (no caps). pip: a small, 10 fps copy for picture-in-picture / thumbnails.
+    static func video(_ id: String, pip: Bool = false) -> String {
+        "/cameras/\(seg(id))/video.mjpeg" + (pip ? "?max_w=640&fps=10" : "")
+    }
     static func snapshot(_ id: String) -> String { "/cameras/\(seg(id))/snapshot.jpg" }
 }
