@@ -370,8 +370,11 @@ struct ReportView: View {
 
     private func photo(_ i: Report.Img, height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s1) {
-            HubImage(path: i.url)
+            // fill images sized by an empty box + overlay: a .fill image's own size never widens the grid cell or
+            // the card (they overlapped and pushed the cards to the screen edges)
+            Color.clear
                 .frame(maxWidth: .infinity).frame(height: height)
+                .overlay { HubImage(path: i.url) }
                 .clipShape(RoundedRectangle(cornerRadius: DS.Radius.md, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture {
