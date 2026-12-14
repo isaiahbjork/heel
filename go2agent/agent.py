@@ -59,6 +59,13 @@ FAR_HIT_M = 6.0  # a drive-time detector hit further than this does not pause th
 HIT_SKIP_M = 1.5  # a hit this close to one Claude already rejected does not pause again
 LOOK_STEPS = 5
 HIT_SCORE = 0.45  # detector score that pauses a drive
+# go_to does not block (go2live 12-13: the model keeps thinking while the dog drives): it waits this long for
+# a quick outcome (refused, no path, route check, a short hop arriving), then returns "driving" and the drive goes on
+# in the background; its end arrives as a note. GO2AGENT_GO_TO_HOLD_S=inf = the old blocking go_to.
+GO_TO_HOLD_S = float(os.environ.get("GO2AGENT_GO_TO_HOLD_S", "4"))
+WAIT_MAX_S = 120.0
+ETA_V = 0.35  # m/s, rough DimOS cruise for the ETA line (UNVERIFIED)
+MOTION_TOOLS = ("look_around", "face", "nudge", "pose", "tilt")  # these stop a running drive first
 FULL_W = 1280  # camera frames are fetched and stored at the source resolution (Go2 front camera 1280x720)
 VIEW_W = 1024  # what Claude sees: ~790 image tokens per 1024x576 frame (640x360 was ~310)
 HERE_M = 1.5  # found within this of the dog: found.here true (the app hides "Go here")
@@ -114,6 +121,67 @@ def thumb(jpeg: bytes, w: int = 640) -> str:
     return _b64(resize_jpeg(jpeg, w, quality=80))
 
 
+PEOPLE_RE = re.compile(r"\b(person|people|someone|somebody|anyone|anybody|intruder|visitor|man|woman|kid|child|guy|"
+                       r"me|him|her|them|who|follow|chase|track)\b", re.I)
+
+
+def _wants_people(t) -> bool:
+    """Person cues pause a drive and come with their image only in a Watch job or a task about people."""
+    return t.source == "watch" or bool(PEOPLE_RE.search(t.text or ""))
+
+
+def _bf_hit(h: dict) -> str:
+    return (f"{_clock(h['t'])} {_cue_cam(h)} frame {h['frame']}, bearing {h.get('bearing_deg')} deg from the dog's "
+            f"heading, ~{h.get('range_m')} m" + (f", about ({h['x']}, {h['y']})" if h.get("x") is not None else ""))
+
+
+def _backfill_text(m: dict) -> str:
+    n, nw = int(m.get("n") or 0), m.get("newest")
+    s = f"Backfill done: {n} person frame{'s' if n != 1 else ''} in the last {m.get('window_min'):g} min"
+    if nw:
+        s += f" (newest at {_clock(nw['t'])}, {_cue_cam(nw)})"
+    return s + f"; {m.get('checked')} frames checked, labelled person in memory (timeline finds them)."
+
+
+def _open_sectors(sectors, pose: dict) -> list:
+    """Clearance sectors widest first: [{bearing_deg, heading_deg, free_m (null = > 3 m)}]."""
+    out = []
+    for sct in sectors or []:
+        if not isinstance(sct, dict):
+            continue
+        f = sct.get("free_m")
+        b = float(sct.get("bearing_deg") or 0)
+        out.append({"bearing_deg": int(b), "free_m": f,
+                    "heading_deg": round(math.degrees(math.remainder(pose["yaw"] + math.radians(b), 2 * math.pi)))})
+    out.sort(key=lambda x: -(x["free_m"] if x["free_m"] is not None else 99.0))
+    return out
+
+
+def _cue_cam(c: dict) -> str:
+    src = str(c.get("src") or "")
+    return {"dog": "the dog's front camera", "rider-back": "the rider phone's back camera (looks forward)",
+            "rider-front": "the rider phone's front camera (looks BACKWARD)"}.get(src, c.get("camera") or src)
+
+
+def _cue_text(c: dict, pose: dict) -> str:
+    """One live person cue as Claude reads it: where relative to the dog NOW (it may have turned since)."""
+    ts = float(c.get("ts") or time.time())
+    rel_now = None
+    if c.get("heading_deg") is not None:
+        rel_now = round(math.degrees(math.remainder(math.radians(c["heading_deg"]) - pose["yaw"], 2 * math.pi)))
+    rng = f"~{c.get('range_m')} m" + (" or closer (box cut off by the frame edge)" if c.get("range_kind") == "cut_off"
+                                       else " (from the box height, rough)")
+    more = f"; {c['n']} detections merged since the last cue" if int(c.get("n") or 1) > 1 else ""
+    if int(c.get("people") or 1) > 1:
+        more += f"; {c['people']} people in that frame (this is the nearest)"
+    return (f"LIVE CUE from the dog's own cameras ({'new' if c.get('fresh') else 'still seen'}): a PERSON on "
+            f"{_cue_cam(c)} at {_clock(ts)} ({_ago(time.time() - ts)}), detector {c.get('conf')}. Bearing "
+            f"{c.get('bearing_deg')} deg from the dog's heading then (+ = left)"
+            + (f", {rel_now} deg from its heading now; face(yaw_deg={c.get('heading_deg')}) turns to it" if rel_now is not None else "")
+            + f". Range {rng}; rough position ({c.get('x')}, {c.get('y')}){more}. This is a detector cue, not a "
+              "confirmed find: look at the frame.")
+
+
 class Cancelled(Exception):
     pass
 
@@ -154,6 +222,14 @@ class Task:
     inbox: list = field(default_factory=list)  # (msg id, text): the user's messages in this chat while the task runs
     source: str = "person"  # "watch": the task came from a Watch camera rule (role watch), not a person
     ext_grounds: list = field(default_factory=list)  # camera event ground points seen this task: {x, y, camera, event}
+    cues: list = field(default_factory=list)  # live person cues from the hub (agent_cue, go2hub/personcues.py), unread
+    cue_wake: bool = False  # a fresh cue / Watch update arrived: a running look_around stops for it
+    drive: object = None  # asyncio.Task of the background drive (go_to returned "driving"), None = not driving
+    drive_info: dict | None = None  # {n, gx, gy, x0, y0, d0, t0} of that drive
+    notes: list = field(default_factory=list)  # content-block lists for Claude: drive ended, scene backfill, ...
+    wake: asyncio.Event = field(default_factory=asyncio.Event)  # set on any news: ends wait() early
+    # the last drive ended stuck (no path / timeout): {look, move, nagged} escape steps since (go2escape 12-13)
+    stuck: dict | None = None
 
 
 class Agent:
@@ -208,9 +284,18 @@ class Agent:
     # hub messages ----------------------------------------------------------------------------------------
     async def _on_msg(self, m: dict) -> None:
         t = m.get("t")
-        if t == "agent_task":
-            if self.working() and self.task is not None and chatstore.safe_id(m.get("chat")) == self.task.chat:
+        if t == "agent_cue":
+            if self.working() and self.task is not None:
+                await self.on_cue(m)
+        elif t == "agent_task":
+            if self.working() and self.task is not None and m.get("watch_update") and self.task.source == "watch":
+                await self.followup(m.get("id"), str(m.get("text") or ""), watch=True)
+            elif self.working() and self.task is not None and chatstore.safe_id(m.get("chat")) == self.task.chat:
                 await self.followup(m.get("id"), str(m.get("text") or ""))
+            elif self.working() and self.task is not None and self.task.source == "watch" and m.get("role") == "watch":
+                # a new Watch sighting while the dog is already on a Watch job (the intruder moved to another camera):
+                # hand it to the running task as live news instead of failing it as "busy"
+                await self.followup(m.get("id"), str(m.get("text") or ""), watch=True)
             else:
                 await self.start(m.get("id"), str(m.get("text") or ""), m.get("chat"), role=m.get("role"))
         elif t == "agent_cancel":
@@ -274,14 +359,17 @@ class Agent:
         self.runner = asyncio.create_task(self._run(self.task))
         await self.push_status()
 
-    async def followup(self, mid, text: str) -> None:
+    async def followup(self, mid, text: str, watch: bool = False) -> None:
         """The user wrote again in the running chat: queue it; Claude gets it right after the current tool call (as user
         text next to the tool_results), or as the next task in this chat if the task ends first."""
         t = self.task
         text = text.strip()
         if not text:
             return
-        t.inbox.append((mid, text))
+        t.inbox.append((mid, ("[WATCH] " if watch else "") + text))
+        if watch:
+            t.cue_wake = True  # a newer sighting: a running look_around stops so Claude can re-plan
+        t.wake.set()
         log.info("message for task %s while working (msg %s): %s", t.id, mid, text[:200])
         ev = {"t": "agent_event", "id": t.id, "msg": mid, "chat": t.chat, "kind": "user", "text": text[:2000],
               "queued": True}
@@ -291,11 +379,94 @@ class Agent:
 
     def _take_inbox(self, t: Task) -> list:
         """Queued messages as user text blocks (cleared)."""
-        out = [{"type": "text", "text": f"User, new message while you work (msg {mid}): {txt}\n"
-                "Read it now: adapt the plan, answer it, or stop, as it asks."} for mid, txt in t.inbox]
+        out = [{"type": "text", "text": (
+            f"NEW WATCH SIGHTING while you work (event {mid}), newer than what you are chasing: {txt[8:]}\n"
+            "The target moved: re-plan toward this newer sighting now (camera_view that camera, then go), "
+            "keep the photos you already have." if txt.startswith("[WATCH] ") else
+            f"User, new message while you work (msg {mid}): {txt}\n"
+            "Read it now: adapt the plan, answer it, or stop, as it asks.")} for mid, txt in t.inbox]
         if t.inbox:
             log.info("delivered %d message(s) to Claude", len(t.inbox))
         t.inbox.clear()
+        return out
+
+    async def on_cue(self, m: dict) -> None:
+        """A live person cue from a camera on the dog: queued for Claude (next tool boundary); a fresh one pauses a
+        running drive / look_around. Shown in the app as event kind "cue"."""
+        t = self.task
+        if m.get("kind") == "backfill":  # the hub's scan of recent frames ended: one short note, no wake
+            t.notes.append([{"type": "text", "text": _backfill_text(m)}])
+            log.info("backfill note: %s", m.get("summary"))
+            return
+        if m.get("kind") == "backfill_hit":  # past person frames found by that scan: a note (+ image), wakes a wait
+            await self._backfill_hits(t, m)
+            return
+        t.cues.append(m)
+        if m.get("fresh") and _wants_people(t):
+            t.cue_wake = True
+        t.wake.set()
+        txt = (f"person on {_cue_cam(m)} at {_clock(m.get('ts') or time.time())}: bearing {m.get('bearing_deg')} deg, "
+               f"~{m.get('range_m')} m")
+        log.info("cue: %s (frame %s, fresh %s)", txt, m.get("frame"), m.get("fresh"))
+        await self.event("cue", txt, frame=m.get("frame"))
+
+    async def _backfill_hits(self, t: Task, m: dict) -> None:
+        hits = [h for h in (m.get("hits") or []) if isinstance(h, dict)]
+        if not hits:
+            return
+        lines = "; ".join(_bf_hit(h) for h in hits) + (f"; +{m['more']} more" if m.get("more") else "")
+        blocks = [{"type": "text", "text": f"PAST SIGHTING (the task-start scan of the last {m.get('window_min'):g} min of "
+                                           f"dog / rider frames found a person; MEMORY, not now): {lines}."}]
+        h = hits[0]
+        if _wants_people(t) and h.get("frame") is not None:
+            j = await self.hub.get_bytes(f"/memory/frame/{h['frame']}.jpg", 4.0)
+            if j:
+                view = await asyncio.to_thread(resize_jpeg, j, 768, 85)
+                w, hh = self._size(view)
+                rider = str(h.get("src") or "").startswith("rider")
+                fid = int(h["frame"])
+                t.frames[fid] = {"kind": EXT_KIND if rider else "camera", "live": False, "t": float(h.get("t") or 0),
+                                 "pose": None, "w": w, "h": hh, "src": "backfill", "jpeg": None, "full": None,
+                                 "task": t.id, "sess": self._mem_session(), "camera": h.get("src"), "name": _cue_cam(h)}
+                blocks += [{"type": "text", "text": self._frame_note(t, fid) + " (the newest of these)"}, img_block(view)]
+        t.notes.append(blocks)
+        log.info("backfill hits: %s", lines[:200])
+        if _wants_people(t):
+            t.wake.set()
+
+    async def _take_cues(self, t: Task) -> list:
+        """Unread cues -> user blocks: per camera the newest (with how many were merged) and its image."""
+        if not t.cues:
+            return []
+        by: dict = {}
+        for c in t.cues:
+            k = c.get("src")
+            if k in by:
+                c = dict(c, n=int(c.get("n") or 1) + int(by[k].get("n") or 1))
+            by[k] = c
+        t.cues.clear()
+        t.cue_wake = False
+        pose = self.pose()
+        out = []
+        for c in sorted(by.values(), key=lambda c: c.get("ts") or 0):
+            out.append({"type": "text", "text": _cue_text(c, pose)})
+            fid = c.get("frame")
+            if not _wants_people(t):  # a task about something else: one line, no image
+                continue
+            j = await self.hub.get_bytes(f"/memory/frame/{fid}.jpg", 4.0) if fid is not None else None
+            if not j:
+                continue
+            view = await asyncio.to_thread(resize_jpeg, j, 768, 85)
+            w, h = self._size(view)
+            rider = str(c.get("src") or "").startswith("rider")
+            t.frames[int(fid)] = {"kind": EXT_KIND if rider else "camera", "live": True, "t": float(c.get("ts") or time.time()),
+                                  "pose": None if rider else c.get("pose"), "w": w, "h": h, "src": "cue",
+                                  "jpeg": view, "full": j, "task": t.id, "sess": self._mem_session(),
+                                  "camera": c.get("camera"), "name": _cue_cam(c)}
+            out += [{"type": "text", "text": self._frame_note(t, int(fid)) + f" (the cue's frame, box {c.get('box')} in "
+                                                                              f"{c.get('w')}x{c.get('h')} px)"},
+                    img_block(view)]
+        log.info("delivered %d cue(s) to Claude", len(by))
         return out
 
     def cancel(self, reason: str) -> None:
@@ -462,8 +633,14 @@ class Agent:
                     elif b.type == "tool_use":
                         uses.append(b)
                 if not uses:
-                    if t.inbox:  # the user wrote while Claude was answering: keep going with that message
-                        messages.append({"role": "user", "content": self._take_inbox(t)})
+                    while t.drive is not None and not self._has_news(t, False):
+                        # Claude ended its turn while the dog drives: an implicit wait, never "done" mid-drive
+                        await self._wait_news(t, WAIT_MAX_S, any_cue=False)
+                    if self._has_news(t, False):
+                        news = self._take_inbox(t) + await self._take_cues(t) + self._take_notes(t)
+                        if t.drive is not None:
+                            news.append({"type": "text", "text": self._progress_line(t)})
+                        messages.append({"role": "user", "content": news})
                         continue
                     await self._finish("done", self._last_text(resp) or "done")
                     return
@@ -484,6 +661,10 @@ class Agent:
                 if finished:
                     return
                 results += self._take_inbox(t)
+                results += await self._take_cues(t)
+                results += self._take_notes(t)
+                if len(results) > len(uses) and t.drive is not None:
+                    results.append({"type": "text", "text": self._progress_line(t)})
                 if self.max_calls is not None and t.calls == self.max_calls - 1:
                     results.append({"type": "text", "text": "Budget: your next model call is the last one. Call report now."})
                 cap = self._over_cap(t)
@@ -504,11 +685,13 @@ class Agent:
             await self._stop_goal()
             await self.event("failed", f"agent error: {type(e).__name__}: {e}"[:300])
         finally:
+            await self._drop_drive(t)
             t.step = "done"
             self.runner = None
             chatstore.close_dangling(messages, f"task ended ({t.cancel_reason or 'stopped'})")
             self.chats.save(t.chat)
             await self.push_status()
+            t.inbox[:] = [x for x in t.inbox if not x[1].startswith("[WATCH] ")]  # camera news dies with its task
             if t.inbox and not t.cancel_reason and self.task is t:
                 # the task ended (report) before the message reached Claude: it becomes the next task in this chat
                 mid = t.inbox[-1][0]
@@ -556,6 +739,9 @@ class Agent:
         t.tool_frames = []
         await self.push_status()
         fn = getattr(self, "tool_" + name, None)
+        halted = None
+        if name in MOTION_TOOLS and t.drive is not None and fn is not None:
+            halted = await self._halt_drive(t, name)
         if fn is None:
             out = (f"unknown tool {name}", True, False)
         else:
@@ -571,6 +757,14 @@ class Agent:
         if not isinstance(out, tuple):
             out = (out, False, False)
         content, err, finished = out[0], out[1], out[2] if len(out) > 2 else False
+        if t.stuck is not None and not err:
+            if name == "look_around":
+                t.stuck["look"] = True
+            elif name in ("nudge", "set_tight"):
+                t.stuck["move"] = True
+        if halted:
+            content = [{"type": "text", "text": halted}] + content if isinstance(content, list) else \
+                f"{halted}\n{content}"
         frames = [f for f in t.tool_frames if isinstance(f, int) and f > 0]
         log.info("tool %s -> %s%s", name, "error: " + str(content)[:200] if err else "ok",
                  f" frames {frames}" if frames else "")
@@ -711,6 +905,11 @@ class Agent:
                 break
             if k + 1 == self.look_steps:
                 break
+            if t.cue_wake:
+                t.cue_wake = False
+                content.append({"type": "text", "text": f"stopped turning after {k + 1} headings: a live cue "
+                                "arrived (below)"})
+                break
             r = await self.hub.request("agent_turn", "agent_turn_result", 15.0, dyaw=step)
             self.check()
             if not r or not r.get("ok"):
@@ -718,6 +917,11 @@ class Agent:
                 content.append({"type": "text", "text": f"turn refused/stopped: {why}; {k + 1} headings only"})
                 break
             await asyncio.sleep(0.3)  # let the camera settle
+        cl = await self.hub.request("clearance", "clearance_result", 5.0)
+        if cl and cl.get("ok") and cl.get("sectors"):
+            content.append({"type": "text", "text": "Clearance all round now (free_m walking straight that way, null "
+                            "= > 3 m; bearing from the heading, + left; heading_deg = face() target), widest first: "
+                            + json.dumps(_open_sectors(cl["sectors"], self.pose()))})
         if hit:
             content.insert(0, {"type": "text", "text": f"DETECTOR HIT: {t.target.label()} candidate at about "
                                f"({hit['x']}, {hit['y']}), bearing {hit['bearing_deg']} deg, range {hit['range_m']} m "
@@ -931,6 +1135,8 @@ class Agent:
                          x=round(gx, 2), y=round(gy, 2))
         await self.push_status()
         plan_only = self.plan_only()
+        replaced = t.drive_info if t.drive is not None else None
+        await self._drop_drive(t)  # a new goal replaces the running one at once (DimOS holds one goal)
         seq0 = self.hub.dimos_seq
         r = await self.hub.request("goal", "goal_result", 5.0, x=round(gx, 3), y=round(gy, 3))
         if not r or not r.get("ok"):
@@ -952,9 +1158,147 @@ class Agent:
         accept = bool(accept_route) or bool(cont and t.trip.get("accept"))
         trip = {"x": x, "y": y, "stop_m": stop_m, "sure": sure, "accept": accept,
                 "legs_done": t.trip["legs_done"] if cont else 0}
-        res = await self._drive(t, gx, gy, seq0, d, approach, trip)
-        res = await self._tight_retry(t, res, gx, gy, d, approach, trip)
+        t.drive_info = {"n": n, "gx": round(gx, 2), "gy": round(gy, 2), "x0": pose["x"], "y0": pose["y"],
+                        "d0": max(0.1, straight), "t0": time.monotonic()}
+        t.drive = asyncio.create_task(self._drive_bg(t, gx, gy, seq0, d, approach, trip, snap_note))
+        drive = t.drive
+        t.wake.clear()
+        await asyncio.wait({drive}, timeout=GO_TO_HOLD_S if math.isfinite(GO_TO_HOLD_S) else None)
+        if drive.done():
+            if t.drive is drive:
+                t.drive, t.drive_info = None, None
+            res = drive.result() or ("drive ended", True)
+            self._note_stuck(t, res)
+            return res
+        drive.add_done_callback(lambda f, t=t: self._drive_done(t, f))
+        p = self.pose()
+        left = math.hypot(gx - p["x"], gy - p["y"])
+        out = {"result": "driving", "goal": [round(gx, 2), round(gy, 2)], "goal_n": n, "left_m": round(left, 1),
+               "eta_s": round(left / ETA_V), "pose": _r(p),
+               "next": "the dog keeps driving; arrival / failure arrives as a note. Meanwhile look and plan "
+                       "(camera_frames, camera_view, timeline, memory_search ...) or wait(); a new go_to "
+                       "redirects at once; look_around / face / nudge / pose stop the drive first"}
+        if replaced:
+            out["replaced"] = f"goal {replaced['n']} ({replaced['gx']}, {replaced['gy']})"
+        return _with_note(json.dumps(out), snap_note)
+
+    async def _drive_bg(self, t: Task, gx, gy, seq0, d, approach, trip, snap_note):
+        """The drive monitor in the background: the old blocking go_to's outcome, or None when cancelled."""
+        try:
+            res = await self._drive(t, gx, gy, seq0, d, approach, trip)
+            res = await self._tight_retry(t, res, gx, gy, d, approach, trip)
+        except Cancelled:
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never leave the dog with a goal on a monitor bug
+            log.exception("drive monitor failed")
+            await self._stop_goal()
+            res = (f"drive monitor failed ({type(e).__name__}): the goal was cancelled", True)
         return _with_note(res, snap_note)
+
+    def _drive_done(self, t: Task, fut) -> None:
+        """A background drive ended (arrived, failed, paused at a leg / detector hit, timeout): a note for Claude."""
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        info = t.drive_info if t.drive is fut else None
+        if t.drive is fut:
+            t.drive, t.drive_info = None, None
+        res = fut.result()
+        if res is None:
+            return
+        self._note_stuck(t, res)
+        content, err = (res[0], bool(res[1])) if isinstance(res, tuple) else (res, False)
+        head = f"DRIVE ENDED (goal {info['n']} ({info['gx']}, {info['gy']}))" if info else "DRIVE ENDED"
+        head += " with a problem:" if err else ":"
+        blocks = [{"type": "text", "text": head}]
+        blocks += content if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+        t.notes.append(blocks)
+        log.info("%s %s", head, str(content)[:200] if not isinstance(content, list) else "(blocks)")
+        t.wake.set()
+
+    @staticmethod
+    def _note_stuck(t: Task, res) -> None:
+        """A drive that ended no path / timeout leaves the task 'stuck' until an escape (look_around + a nudge or
+        set_tight) or a later arrival; report() asks for the escape once (go2escape 12-13)."""
+        c = res[0] if isinstance(res, tuple) else res
+        txt = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c if isinstance(b, dict))
+        if '"result": "no path"' in txt or '"result": "timeout"' in txt:
+            t.stuck = {"look": False, "move": False, "nagged": False}
+            log.info("task %s: drive ended stuck", t.id)
+        elif '"result": "arrived"' in txt:
+            t.stuck = None
+
+    async def _drop_drive(self, t: Task) -> None:
+        """Forget the background drive monitor (the goal itself stays: a new goal replaces it, _stop_goal stops it)."""
+        d, t.drive, t.drive_info = t.drive, None, None
+        if d is not None and not d.done():
+            d.cancel()
+            try:
+                await d
+            except BaseException:  # noqa: BLE001 - its own cancel; nothing to report
+                pass
+
+    async def _halt_drive(self, t: Task, why: str) -> str | None:
+        info = t.drive_info
+        if t.drive is None:
+            return None
+        await self._drop_drive(t)
+        await self._stop_goal()
+        log.info("drive stopped for %s", why)
+        return (f"(the drive to goal {info['n']} ({info['gx']}, {info['gy']}) was stopped first: {why} moves the dog; "
+                "go_to it again to carry on)" if info else f"(the running drive was stopped first: {why})")
+
+    def _progress_line(self, t: Task) -> str:
+        i = t.drive_info
+        if t.drive is None or not i:
+            return "The dog is not driving."
+        p = self.pose()
+        left = math.hypot(i["gx"] - p["x"], i["gy"] - p["y"])
+        pct = max(0, min(100, round(100 * (1 - left / i["d0"]))))
+        return (f"DRIVE PROGRESS: goal {i['n']} ({i['gx']}, {i['gy']}): {pct}% there, {left:.1f} m left, "
+                f"{time.monotonic() - i['t0']:.0f} s driving; dog at ({p['x']:.2f}, {p['y']:.2f}) facing "
+                f"{math.degrees(p['yaw']):.0f} deg. It keeps driving unless you go_to elsewhere or stop.")
+
+    def _take_notes(self, t: Task) -> list:
+        out = [b for n in t.notes for b in n]
+        t.notes.clear()
+        return out
+
+    def _has_news(self, t: Task, any_cue: bool) -> bool:
+        return bool(t.notes or t.inbox or (t.cues and (any_cue or _wants_people(t))))
+
+    async def _wait_news(self, t: Task, max_s: float, any_cue: bool) -> str:
+        end = time.monotonic() + max_s
+        while True:
+            self.check()
+            if self._has_news(t, any_cue):
+                return "news"
+            if t.drive is None and not any_cue:
+                return "not driving"
+            left = end - time.monotonic()
+            if left <= 0:
+                return "timeout"
+            t.wake.clear()
+            try:
+                await asyncio.wait_for(t.wake.wait(), min(left, 1.0))
+            except asyncio.TimeoutError:
+                pass
+
+    async def tool_wait(self, t: Task, max_s: float = 30, until: str = "arrive"):
+        max_s = max(1.0, min(WAIT_MAX_S, float(max_s or 30)))
+        t0 = time.monotonic()
+        why = await self._wait_news(t, max_s, any_cue=until == "event")
+        if why == "news" and t.drive is None and not t.inbox and not t.cues and \
+                any(str(nb[0].get("text", "")).startswith("DRIVE ENDED") for nb in t.notes if nb):
+            why = "not driving"
+        elif why == "not driving" and until != "event":
+            return json.dumps({"result": "nothing to wait for: the dog is not driving", "pose": _r(self.pose())})
+        out = {"result": {"news": "news arrived (below)", "timeout": "timeout, still driving" if t.drive is not None else "timeout, no news",
+                          "not driving": "the drive ended (below)"}[why], "waited_s": round(time.monotonic() - t0, 1)}
+        if t.drive is not None:
+            out["drive"] = self._progress_line(t)
+        return json.dumps(out)
 
     async def _tight_retry(self, t: Task, res, gx, gy, d, approach, trip):
         """12-12 16:19: DimOS gave up at a 0.40 m gap ("Tight mode plans for 0.40 m") with Tight off; the user had to
@@ -1318,6 +1662,35 @@ class Agent:
                        "nothing within 3 m")
         return json.dumps(out)
 
+    async def tool_frontiers(self, t: Task):
+        """Where to explore when the map is thin or nobody knows where a camera looks (go2escape 12-13)."""
+        p = self.pose()
+        cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+
+        def calc():
+            occ = locate.occupancy(cloud, self.hub.grid, h_lo=locate.WALL_LO)
+            return locate.frontiers(cloud, (p["x"], p["y"], p["yaw"]), occ)
+        try:
+            fr = await asyncio.to_thread(calc)
+        except Exception:
+            log.warning("frontiers failed", exc_info=True)
+            fr = None
+        out = {"pose": _r(p)}
+        if fr:
+            out.update(fr)
+        cl = await self.hub.request("clearance", "clearance_result", 5.0)
+        if cl and cl.get("ok"):
+            out["open_sectors"] = _open_sectors(cl.get("sectors"), p)
+        if not (fr and fr["frontiers"]):
+            out["note"] = ("the LiDAR map has no reachable frontier here (thin or empty map): use open_sectors (the live "
+                           "obstacle scan, bearing from the heading, + left): go_to a point 1.5-2.5 m out along the "
+                           "widest one toward where you need to go, then frontiers() again: the map grows as you drive")
+        out["read"] = ("frontiers = reachable edges of the mapped floor that border never-seen space: x, y (a goal on "
+                       "known floor), bearing from the dog's heading (+ left), walk_m, size_m (edge length; big = a "
+                       "wide way on). Pick the one toward the likely direction (camera image content, direction of "
+                       "travel, timeline), go_to it, look_around there, re-plan.")
+        return json.dumps(out)
+
     async def tool_tag_place(self, t: Task, name: str):
         name = str(name).strip()[:40]
         if not name:
@@ -1348,6 +1721,7 @@ class Agent:
         return json.dumps({"target": tg.label(), "watching_while_driving": True, "hits_now": []})
 
     async def tool_stop(self, t: Task):
+        await self._drop_drive(t)
         t.goal_active = True
         await self._stop_goal()
         return "goal cancelled; the dog stops"
@@ -1452,9 +1826,9 @@ class Agent:
         return json.dumps({"ok": True, "facing_deg": round(math.degrees(q["yaw"])),
                            "asked_deg": round(math.degrees(want)), "pose": _r(q)})
 
-    async def _frames_list(self, since=None, until=None, src=None, limit=400) -> list:
+    async def _frames_list(self, since=None, until=None, src=None, limit=400, labelled=False) -> list:
         q = f"/memory/frames?limit={limit}" + (f"&since={since:.0f}" if since else "") + \
-            (f"&until={until:.0f}" if until else "") + (f"&src={src}" if src else "")
+            (f"&until={until:.0f}" if until else "") + (f"&src={src}" if src else "") + ("&labelled=1" if labelled else "")
         d = await self.hub.get_json(q, 8.0)
         return (d or {}).get("frames") or [] if isinstance(d, dict) else []
 
@@ -1466,7 +1840,10 @@ class Agent:
             return cache[cam_id]
         since = time.time() - hours * 3600
         evs = [r for r in await self._frames_list(since=since, src=f"watch:{cam_id}", limit=300)
-               if any(w in f"{r.get('label') or ''} {r.get('desc') or ''}".lower() for w in ("dog", "robot"))]
+               # the detector is not trained on robot dogs: it labels the Go2 dog / cat / bear / cow / horse / sheep
+               # (12-13 side yard: 6 sightings, 1 "dog"); a real animal far from the dog falls out of the median
+               if any(w in f"{r.get('label') or ''} {r.get('desc') or ''}".lower()
+                      for w in ("dog", "robot", "cat", "bear", "cow", "horse", "sheep"))]
         pts = []
         for e in evs[:12]:
             ts = float(e.get("t") or 0)
@@ -1481,6 +1858,18 @@ class Agent:
             out = {"x": round(xs[len(xs) // 2], 1), "y": round(ys[len(ys) // 2], 1), "n": len(pts),
                    "spread_m": round(max(xs[-1] - xs[0], ys[-1] - ys[0]), 1),
                    "how": "median dog pose when this camera saw the dog: a spot inside its view"}
+            # kept by the hub in the map frame across restarts (go2escape 12-13: a restart wiped memory and the
+            # agent "did not know" where the Back yard camera looks)
+            await self.hub.http_json("POST", "/memory/camviews", {"camera": cam_id, **out})
+        else:
+            d = await self.hub.get_json("/memory/camviews", 4.0)
+            v = ((d or {}).get("views") or {}).get(cam_id) if isinstance(d, dict) else None
+            if isinstance(v, dict) and v.get("x") is not None:
+                out = {"x": round(float(v["x"]), 1), "y": round(float(v["y"]), 1), "n": v.get("n"),
+                       "spread_m": v.get("spread_m"),
+                       "how": f"remembered from {v.get('n')} earlier sightings ({_ago(float(v.get('age_s') or 0))} "
+                              "old, kept across hub restarts; if the dog itself was rebooted since, check it against "
+                              "the camera image)"}
         cache[cam_id] = out
         return out
 
@@ -1511,12 +1900,13 @@ class Agent:
                 hits = [h for h in hits if float(h.get("score") or 0) >= top - 0.03]
             rows += hits
             words = {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 2}
-            for e in await self._frames_list(since=since, until=until, src=src if (src or "").startswith("watch") else "watch"):
+            # labelled frames: Watch events + the dog / rider cameras' person cues (go2hub/personcues.py)
+            for e in await self._frames_list(since=since, until=until, src=src, labelled=True):
                 blob = f"{e.get('label') or ''} {e.get('desc') or ''}".lower()
                 if words & set(re.findall(r"[a-z]+", blob)) and not any(e.get("frame") == h.get("frame") for h in rows):
                     rows.append(e)
         else:
-            rows = await self._frames_list(since=since, until=until, src=src or "watch", limit=60)
+            rows = await self._frames_list(since=since, until=until, src=src, labelled=not src, limit=60)
         if isinstance(near, dict) and "x" in near and "y" in near:
             nx, ny, nr = float(near["x"]), float(near["y"]), float(near.get("r", 3.0))
 
@@ -1643,6 +2033,14 @@ class Agent:
 
     async def tool_report(self, t: Task, text: str, found=None, frame=None):
         text = str(text).strip()
+        s = t.stuck
+        if s is not None and not (s["look"] and s["move"]) and not s["nagged"] and not self.plan_only():
+            s["nagged"] = True
+            return ("not reported yet: the last drive ended stuck (no path / timeout) and you have not tried to get "
+                    "out. Escape first: set_tight(true); look_around (full 360, read the clearance per bearing); "
+                    "face the widest opening toward where you need to go; nudge 0.15-0.3 m, clearance(), repeat; "
+                    "after 0.5-1 m of progress go_to again; set_tight(false) in open floor. Report stuck only after "
+                    "several rounds made no progress (report again now only if escaping is impossible)."), True
         if isinstance(found, dict):
             fid = found.get("frame")
             if fid is None:
@@ -1835,6 +2233,15 @@ class Agent:
         text = " ".join(str(text or "").split())[:200]
         if not text:
             return "empty text", True
+        if t.source == "watch":
+            # trespass warning (SYSTEM section 6): at most twice per job; never a false police claim
+            n = t.__dict__.get("_said", 0)
+            if n >= 2:
+                return "not said: two lines already on this job; keep 2-3 m away and keep photographing", True
+            if re.search(r"\b(police|cops?|911|sheriff)\b", text, re.I) and not re.search(r"\bpolice\b", t.text, re.I):
+                return ("not said: do not mention police unless the rule text itself says police were called; "
+                        "use the plain warning"), True
+            t.__dict__["_said"] = n + 1
         st, d = await self.hub.http_json("POST", "/rider/say", {"text": text, "from": "agent"})
         if st == 0:
             return f"hub not reachable: {d}", True
@@ -1917,6 +2324,21 @@ class Agent:
         if not d.get("riders"):
             return "no rider phone"
         return f"rider forward camera zooming to {factor:g}x" + (f" centred on ({x:.2f}, {y:.2f})" if x is not None and y is not None else "") + " (camera_view in ~1 s to see it)"
+
+    async def tool_rider_light(self, t: Task, on: bool, level: float | None = None):
+        body = {"on": bool(on)}
+        if on and level is not None:
+            body["level"] = level
+        st, d = await self.hub.http_json("POST", "/rider/torch", body)
+        if st == 0:
+            return f"hub not reachable: {d}", True
+        if st == 404:
+            return "no rider phone (this hub has no rider support)"
+        if st >= 400 or not isinstance(d, dict):
+            return f"hub refused ({st}): {d}", True
+        if not d.get("riders"):
+            return "no rider phone"
+        return "rider light " + (f"on ({body.get('level', 1)})" if on else "off")
 
     async def tool_heard(self, t: Task, since_s: float = 60):
         since = max(1.0, min(float(since_s), 3600.0))

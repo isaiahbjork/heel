@@ -6,6 +6,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root so `im
 # hub memory in tests: a throwaway store, no CLIP model load (same as go2hub/conftest.py)
 os.environ.setdefault("GO2HUB_MEMORY", str(Path(__file__).with_name(".pytest_cache") / "go2mem"))
 os.environ.setdefault("GO2HUB_EMBED", "off")
+# live person cues (go2hub/personcues.py): never the real Watch detector from tests (tests inject a fake one)
+os.environ.setdefault("GO2HUB_CUES", "off")
+# the scripted tests were written for the blocking go_to: same drive code, held until it ends. The non-blocking
+# path (production default 4 s) is tested in tests/test_async_drive.py with a short hold.
+os.environ.setdefault("GO2AGENT_GO_TO_HOLD_S", "inf")
 
 import pytest  # noqa: E402
 

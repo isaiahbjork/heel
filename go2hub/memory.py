@@ -94,8 +94,8 @@ def rank(text: str, places: list[dict], ids: list[int], emb: np.ndarray | None, 
 
 
 def _flt(m) -> dict | None:
-    """since / until (epoch s) / src ("dog", "rider", "rider-back", "watch", "watch:<id>") from a memory_query message
-    or /memory/frames query; None when none is given."""
+    """since / until (epoch s) / src ("dog", "rider", "rider-back", "watch", "watch:<id>") / labelled (only frames
+    with a label) from a memory_query message or /memory/frames query; None when none is given."""
     out = {}
     for k in ("since", "until"):
         try:
@@ -106,6 +106,8 @@ def _flt(m) -> dict | None:
             pass
     if isinstance(m.get("src"), str) and m.get("src"):
         out["src"] = m["src"][:64]
+    if m.get("labelled") in (True, 1, "1", "true"):
+        out["labelled"] = True  # only frames with a detector / event label (Watch events, dog-camera person cues)
     return out or None
 
 
@@ -448,6 +450,57 @@ class Memory:
         r = await self._run(lambda: self._store_frame(jpeg, rec))
         return None if r is None else r["id"]
 
+    async def add_labelled(self, jpeg: bytes, pose: dict, src: str = "dog", yaw_off: float = 0.0,
+                           mount: dict | None = None, label: str = "person", desc: str | None = None) -> int | None:
+        """A dog-mounted camera's frame with a detection (go2hub/personcues.py): stored like on_video's frames (pose =
+        the dog's at that frame, + yaw_off for the backward camera) plus `label` / `desc`, so timeline and
+        memory_search find it. Not sampled: every call stores (the caller rate-limits)."""
+        p = dict(pose, yaw=math.remainder(float(pose["yaw"]) + yaw_off, 2 * math.pi)) if yaw_off else dict(pose)
+        snap = self._snapshot(p)
+        if src and src != "dog":
+            snap["src"] = src
+        if mount:
+            snap["mount"] = mount
+        snap["label"] = label
+        if desc:
+            snap["desc"] = desc
+        if self.pending > MAX_PENDING + 2:
+            self.skipped += 1
+            return None
+        r = await self._run(lambda: self._store_frame(jpeg, snap))
+        return None if r is None else r["id"]
+
+    # scene backfill (go2hub/personcues.py, worker side) ----------------------------------------------------
+    def scan_candidates(self, since: float, limit: int) -> list[dict]:
+        """Dog / rider camera frames since `since` with no label and not scanned yet, newest first."""
+        out = []
+        for r in reversed(self.store.recs):
+            if (r.get("t") or 0) < since:
+                break
+            src = r.get("src") or "dog"
+            if r.get("kind", "camera") != "camera" or r.get("fixed") or r.get("label") or r.get("scanned") or \
+                    not (src == "dog" or src.startswith("rider-")):
+                continue
+            here = r.get("sess") == self.session
+            out.append({"id": r["id"], "src": src, "t": r.get("t"), "mount": r.get("mount"),
+                        "pose": {"x": r["x"], "y": r["y"], "yaw": r["yaw"]} if here and r.get("x") is not None else None})
+            if len(out) >= limit:
+                break
+        return out
+
+    def frame_bytes(self, fid: int) -> bytes | None:
+        p = self.store.frames_dir / f"{int(fid)}.jpg"
+        return p.read_bytes() if p.exists() else None
+
+    def mark_scanned(self, fid: int, label: str | None = None, desc: str | None = None) -> None:
+        r = self.store.by_id(int(fid))
+        if r is None:
+            return
+        r["scanned"] = 1
+        if label:
+            r["label"], r["desc"] = label, desc
+        self.store.dirty = True
+
     def _snapshot(self, pose) -> dict:
         a = self.hub.map.m_from_odom
         rec = {"t": round(time.time(), 3), "x": round(pose["x"], 3), "y": round(pose["y"], 3),
@@ -571,6 +624,8 @@ class Memory:
         if flt.get("since") is not None and t < flt["since"]:
             return False
         if flt.get("until") is not None and t > flt["until"]:
+            return False
+        if flt.get("labelled") and not r.get("label"):
             return False
         src = flt.get("src")
         if src:

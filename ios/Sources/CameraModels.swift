@@ -20,6 +20,9 @@ nonisolated struct ExternalCamera: Decodable, Equatable, Identifiable, Sendable 
     /// Rider back camera zoom (1 = none, 0.5 = ultrawide) and the part of the full frame it streams (0..1).
     var zoom: Double?
     var crop: CGRect?
+    /// Rider flashlight (back camera torch), from meta.torch.
+    var torchOn = false
+    var torchLevel = 1.0
 
     init(id: String, name: String, live: Bool) { self.id = id; self.name = name; self.live = live }
 
@@ -39,12 +42,14 @@ nonisolated struct ExternalCamera: Decodable, Equatable, Identifiable, Sendable 
         calibrated = (try? c.decodeIfPresent(Bool.self, forKey: .calibrated)) ?? false
         lastEvent = try? c.decodeIfPresent(CameraEvent.self, forKey: .last_event)
         if let m = try? c.decodeIfPresent(Meta.self, forKey: .meta) { position = m.position; lens = m.lens; zoom = m.zoom
-            if let c = m.crop { crop = CGRect(x: c.x, y: c.y, width: c.w, height: c.h) } }
+            if let c = m.crop { crop = CGRect(x: c.x, y: c.y, width: c.w, height: c.h) }
+            if let t = m.torch { torchOn = t.on ?? false; torchLevel = t.level ?? 1 } }
     }
     enum K: String, CodingKey { case id, name, kind, live, fps, w, h, calibrated, last_event, meta }
     private struct Meta: Decodable {
-        var position: String?, lens: String?, zoom: Double?, crop: Crop?
+        var position: String?, lens: String?, zoom: Double?, crop: Crop?, torch: Torch?
         struct Crop: Decodable { var x, y, w, h: Double }
+        struct Torch: Decodable { var on: Bool?; var level: Double? }
     }
 
     /// A rider phone's forward camera: its lens can be switched remotely.

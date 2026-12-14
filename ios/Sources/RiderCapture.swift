@@ -277,6 +277,7 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
     // Camera-app zoom: Z = UI factor (0.5 = ultrawide ... 15). Lens + sensor zoom from the device, then a digital
     // crop of the (up to 4K) capture of at most 2x at the crop centre, so a 1080p stream keeps full detail and pans.
     private var zoom = 1.0
+    private var torch: (on: Bool, level: Float) = (false, 1)
     private var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var virtual = false  // back = builtInTripleCamera / builtInDualWideCamera (the device switches lenses)
     private var k = 1.0  // virtual: device videoZoomFactor per UI 1x (2 when the ultrawide is in it)
@@ -365,9 +366,12 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
 
     func stop() {
         queue.async { [weak self] in
-            self?.session.stopRunning()
-            self?.backEnc.reset()
-            self?.frontEnc.reset()
+            guard let self else { return }
+            self.lock.lock(); self.torch.on = false; self.lock.unlock()
+            self.applyTorch()  // never leave the light on after Rider mode
+            self.session.stopRunning()
+            self.backEnc.reset()
+            self.frontEnc.reset()
         }
     }
 
@@ -410,6 +414,29 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
             }
         }
         requestKeyframe()
+    }
+
+    var torchState: (on: Bool, level: Float) { lock.lock(); defer { lock.unlock() }; return torch }
+
+    /// Flashlight = the back camera's torch (works while capturing, also in multi-cam). level 0.1..1.
+    func setTorch(_ on: Bool, level: Float) -> (Bool, Float) {
+        queue.sync {
+            lock.lock(); torch = (on, max(0.1, min(level, 1))); lock.unlock()
+            applyTorch()
+            return torchState
+        }
+    }
+
+    /// (capture queue) the wanted torch state on the current back device; again after a lens switch.
+    private func applyTorch() {
+        lock.lock(); let t = torch; lock.unlock()
+        guard let dev = backIn?.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil else { return }
+        if t.on, dev.isTorchModeSupported(.on) {
+            try? dev.setTorchModeOn(level: min(t.level, AVCaptureDevice.maxAvailableTorchLevel))
+        } else if dev.isTorchModeSupported(.off) {
+            dev.torchMode = .off
+        }
+        dev.unlockForConfiguration()
     }
 
     var zoomFactor: Double { lock.lock(); defer { lock.unlock() }; return zoom }
@@ -581,6 +608,7 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
         if let f = frontIn?.device { frontSize = Self.dims(f.activeFormat) }
         lock.unlock()
         applyRotation()
+        applyTorch()
         return true
     }
 

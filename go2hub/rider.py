@@ -249,6 +249,18 @@ class Rider:
                 n = self.set_lens(m.get("lens"))
                 self.hub._push(cid, {"t": "rider_lens_result", "ok": n > 0, "riders": n, "lens": m.get("lens")})
             return True
+        if t == "rider_torch":
+            if s.role_of(cid) == "pilot":
+                n = self.torch(m.get("on"), m.get("level"))
+                self.hub._push(cid, {"t": "rider_torch_result", "ok": n > 0, "riders": n})
+            return True
+        if t == "dog_light":
+            if s.role_of(cid) == "pilot":
+                async def go():
+                    r = await self.dog_light(m.get("level"))
+                    self.hub._push(cid, {"t": "dog_light_result", **r})
+                asyncio.get_running_loop().create_task(go())
+            return True
         if t == "rider_zoom":
             if s.role_of(cid) == "pilot":
                 n = self.zoom(m.get("factor"), m.get("x"), m.get("y"))
@@ -281,11 +293,13 @@ class Rider:
             r = self.riders.get(cid)
             if r is not None:
                 r["status"] = {k: m.get(k) for k in ("battery", "thermal", "fps", "res", "max_res", "lens", "codec",
-                                                     "kbps", "auto", "zoom", "crop") if m.get(k) is not None}
+                                                     "kbps", "auto", "zoom", "crop", "torch") if m.get(k) is not None}
                 cam = self.hub.cameras.cams.get(self._cam_id(r, "back"))
                 if cam is not None and isinstance(cam.info_in.get("meta"), dict) and m.get("zoom") is not None:
                     cam.info_in["meta"]["zoom"] = m.get("zoom")  # back camera zoom + crop (0..1 of the 1x frame)
                     cam.info_in["meta"]["crop"] = m.get("crop")
+                if cam is not None and isinstance(cam.info_in.get("meta"), dict) and isinstance(m.get("torch"), dict):
+                    cam.info_in["meta"]["torch"] = m["torch"]  # {on, level}
             return True
         if t == "audio_register":
             r = self.riders.get(cid)
@@ -332,8 +346,11 @@ class Rider:
         pos = meta.get("position")
         if mem is None or pos not in POSITIONS:
             return
-        mem.on_video(jpg, src=f"rider-{pos}", yaw_off=math.pi if pos == "front" else 0.0,
-                     mount={k: meta.get(k) for k in ("mount", "facing", "lens", "zoom") if meta.get(k) is not None})
+        mount = {k: meta.get(k) for k in ("mount", "facing", "lens", "zoom", "hfov_deg") if meta.get(k) is not None}
+        mem.on_video(jpg, src=f"rider-{pos}", yaw_off=math.pi if pos == "front" else 0.0, mount=mount)
+        cues = getattr(self.hub, "cues", None)
+        if cues is not None:  # live person cues for a running task (go2hub/personcues.py)
+            cues.feed(f"rider-{pos}", jpg, yaw_off=math.pi if pos == "front" else 0.0, mount=mount, name=cam.id)
 
     def _fanout(self, cid: str, cam_id: str, au: bytes) -> None:
         """H.264 passthrough: each client gets every access unit from a keyframe on; a client that falls behind
@@ -407,6 +424,41 @@ class Rider:
         log.info("rider_stream %s %s to %d rider(s)", resolution, lens or "", len(self.riders))
         return len(self.riders)
 
+    def torch(self, on, level=None) -> int:
+        """Rider flashlight (the back camera's torch): on bool, level 0.1..1 (default 1). 0 = bad args or no rider."""
+        if not isinstance(on, bool):
+            return 0
+        msg = {"t": "rider_torch", "on": on}
+        if on:
+            try:
+                msg["level"] = round(max(0.1, min(1.0, float(level if level is not None else 1.0))), 2)
+            except (TypeError, ValueError):
+                return 0
+        for cid in self.riders:
+            self.hub._push(cid, msg)
+        log.info("rider_torch %s to %d rider(s)", msg, len(self.riders))
+        return len(self.riders)
+
+    async def dog_light(self, level) -> dict:
+        """The Go2's own front LED brightness 0..10 (VUI request rt/api/vui/request, api 1005 SetBrightness,
+        parameter {"brightness": n}: unitree_sdk2 go2 vui_api ids, UNVERIFIED on the Air)."""
+        try:
+            n = int(level)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "level 0..10"}
+        if not 0 <= n <= 10:
+            return {"ok": False, "reason": "level 0..10"}
+        link = self.hub.link
+        if link is None or not hasattr(link, "request") or not getattr(link, "connected", False):
+            return {"ok": False, "level": n, "reason": "no dog link"}
+        try:
+            ans = await link.request("rt/api/vui/request", 1005, json.dumps({"brightness": n}), timeout=3.0)
+        except Exception as e:
+            return {"ok": False, "level": n, "reason": f"{type(e).__name__}: {e}"[:200]}
+        code = ((ans or {}).get("data") or {}).get("header", {}).get("status", {}).get("code") if isinstance(ans, dict) else None
+        log.info("dog_light %d -> %s", n, code)
+        return {"ok": code in (0, None), "level": n, "code": code}
+
     def zoom(self, factor, x=None, y=None) -> int:
         """Camera-app zoom of the back camera: factor 0.5 (ultrawide) .. 15 (lens chosen by the phone, then up to 2x
         digital crop of the 4K capture, then sensor zoom); x, y (0..1 of the full upright frame) = the crop centre
@@ -479,7 +531,8 @@ class Rider:
         return [web.post("/rider/say", self.h_say), web.get("/rider/heard", self.h_heard),
                 web.get("/rider", self.h_list), web.post("/rider/stream", self.h_stream),
                 web.post("/rider/photo", self.h_photo), web.post("/rider/lens", self.h_lens),
-                web.post("/rider/zoom", self.h_zoom), web.get("/cameras/{cam}/h264", self.h_h264), web.get("/rider/photo/{req}.jpg", self.h_photo_jpg)]
+                web.post("/rider/zoom", self.h_zoom), web.post("/rider/torch", self.h_torch),
+                web.post("/dog/light", self.h_dog_light), web.get("/cameras/{cam}/h264", self.h_h264), web.get("/rider/photo/{req}.jpg", self.h_photo_jpg)]
 
     async def _body(self, req) -> dict | None:
         if not self.hub.cameras._pilot_ok(req):
@@ -511,6 +564,23 @@ class Rider:
             return web.json_response({"ok": False, "riders": 0, "error": "no rider phone"})
         n = self.set_lens(body["lens"])
         return web.json_response({"ok": n > 0, "riders": n, "lens": body["lens"]})
+
+    async def h_torch(self, req):
+        body = await self._body(req)
+        if body is None:
+            return web.json_response({"error": "pairing code required (X-Pair-Code)"}, status=403)
+        if not self.riders:
+            return web.json_response({"ok": False, "riders": 0, "error": "no rider phone"})
+        n = self.torch(body.get("on"), body.get("level"))
+        if n == 0:
+            return web.json_response({"error": "on: true/false, level: 0.1..1"}, status=400)
+        return web.json_response({"ok": True, "riders": n})
+
+    async def h_dog_light(self, req):
+        body = await self._body(req)
+        if body is None:
+            return web.json_response({"error": "pairing code required (X-Pair-Code)"}, status=403)
+        return web.json_response(await self.dog_light(body.get("level")))
 
     async def h_zoom(self, req):
         body = await self._body(req)

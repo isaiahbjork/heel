@@ -744,6 +744,10 @@ final class HubClient {
     func sendAudioTalk(_ on: Bool) { send(["t": "audio_talk", "on": on]) }
     /// Rider phone forward lens: wide / ultrawide / tele (pilot; the phone answers with its new lens in state).
     func sendRiderLens(_ lens: String) { send(["t": "rider_lens", "lens": lens]) }
+    /// Rider flashlight on / off (level 0.1..1).
+    func sendRiderTorch(_ on: Bool, level: Double = 1) { send(on ? ["t": "rider_torch", "on": true, "level": level] : ["t": "rider_torch", "on": false]) }
+    /// The Go2's own front LEDs 0..10 (hub dog_light; UNVERIFIED on the Air).
+    func sendDogLight(_ level: Int) { send(["t": "dog_light", "level": level]) }
     /// Rider phone forward camera zoom (sensor zoom, 1 = none); x, y = focus point (0..1 of the frame).
     func sendRiderZoom(_ factor: Double, x: Double? = nil, y: Double? = nil) {
         var m: [String: Any] = ["t": "rider_zoom", "factor": (factor * 100).rounded() / 100]

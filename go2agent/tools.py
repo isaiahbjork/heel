@@ -33,9 +33,12 @@ TOOLS = [
     },
     {
         "name": "go_to",
-        "description": "Send a navigation goal (DimOS plans and drives) and wait until it arrives or fails. While "
+        "description": "Send a navigation goal (DimOS plans and drives). It does NOT wait for arrival: after a few "
+                       "seconds it returns \"driving\" (goal, m left, ETA) and the dog keeps going; the end of the "
+                       "drive (arrived, failed, leg reached, detector hit, timeout) comes later as a DRIVE ENDED note "
+                       "(quick outcomes come straight back). A new go_to replaces the running goal at once. While "
                        "driving, the local detector checks every frame for the search target; a hit pauses the "
-                       "drive and returns the frame for you to confirm. stop_m > 0 stops that far short of (x, y) "
+                       "drive and the note carries the frame for you to confirm. stop_m > 0 stops that far short of (x, y) "
                        "(use 1.0 to approach a found object). Plan only mode: the path is planned and shown, the "
                        "dog does not move. Over floor the LiDAR has seen the dog drives the whole way in one go; a "
                        "route that runs into never-seen floor pauses at its edge (\"leg reached\"): look, then go_to "
@@ -85,6 +88,24 @@ TOOLS = [
         "name": "stop",
         "description": "Cancel the current navigation goal; the dog stops and stands.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "frontiers",
+        "description": "Where to explore: reachable edges of the LiDAR-mapped floor that border never-seen space "
+                       "(x, y goal on known floor, bearing from the dog's heading, walk_m, size_m), biggest-nearest "
+                       "first, plus open_sectors from the live obstacle scan (works with an empty map). For when "
+                       "the map is thin (after a restart) or nobody knows where a camera looks.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "wait",
+        "description": "Wait while the dog drives, when you have nothing better to do. Returns at once on news "
+                       "(the drive ended, a live person cue, a Watch sighting, a message from the user: all below the "
+                       "result, with the drive's progress), else after max_s. until \"arrive\" (default) returns "
+                       "when nothing is driving; \"event\" also waits without a drive and returns on any cue.",
+        "input_schema": {"type": "object", "properties": {
+            "max_s": {"type": "number", "minimum": 1, "maximum": 120, "description": "default 30"},
+            "until": {"type": "string", "enum": ["arrive", "event"]}}, "additionalProperties": False},
     },
     {
         "name": "camera_zoom",
@@ -149,8 +170,9 @@ TOOLS = [
         "description": "Distances around the dog now, from the hub's obstacle memory (LiDAR, low objects included), "
                        "in metres: per side (front/back/left/right) the nearest obstacle, free_m (how far the body can "
                        "move straight that way before it touches) and drive_m (how far before the brake stops it); free_m "
-                       "along headings -60/-30/0/+30/+60 deg (+ = left); whether DimOS can turn in place here; tight "
-                       "mode. Use it before maneuvering near walls or furniture.",
+                       "along headings -60/-30/0/+30/+60 deg (+ = left) and in 12 sectors all round (sectors: bearing_deg "
+                       "0, 30 ... 180, -150 ... -30); whether DimOS can turn in place here; tight mode. Use it before "
+                       "maneuvering near walls or furniture and to pick an opening when boxed in.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -239,7 +261,8 @@ TOOLS += [
         "name": "say",
         "description": "Speak one short line out loud through the rider phone's speaker (the phone on the dog's "
                        "back). Short, polite, never threatening; at most ~20 words. Only when the task or the user "
-                       "asks you to speak, or a Watch rule's text asks the dog to say something. Returns \"no rider "
+                       "asks you to speak, a Watch rule's text asks the dog to say something, or a Watch security "
+                       "job's trespass warning (see the prompt). Returns \"no rider "
                        "phone\" when none is connected.",
         "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"],
                          "additionalProperties": False},
@@ -287,6 +310,16 @@ TOOLS += [
             "x": {"type": "number", "minimum": 0, "maximum": 1},
             "y": {"type": "number", "minimum": 0, "maximum": 1}},
             "required": ["factor"], "additionalProperties": False},
+    },
+    {
+        "name": "rider_light",
+        "description": "The rider phone's flashlight (its back camera torch, lights what the forward camera sees, a "
+                       "few metres). on true/false, level 0.1..1 (default 1). Turn it on in the dark before looking "
+                       "or taking photos; off when done (it heats the phone and drains its battery).",
+        "input_schema": {"type": "object", "properties": {
+            "on": {"type": "boolean"},
+            "level": {"type": "number", "minimum": 0.1, "maximum": 1}},
+            "required": ["on"], "additionalProperties": False},
     },
     {
         "name": "heard",
@@ -408,6 +441,9 @@ is instant.
 
 4. SEARCH ("find the ball", "there's a note somewhere in the backyard, don't stop until you find it"):
 - detect(target) when it has a simple colour (the detector then watches while driving).
+- First step: timeline(target) across ALL cameras (fixed + dog + rider; newest sightings matter most) with their \
+direction of travel, then plan. Do not wait for it, but the hub also scans the last minutes of dog / rider frames \
+for people in the background: PAST SIGHTING notes as it finds them, then "Backfill done".
 - Before walking: memory_search(target) and timeline(target) (it may have been seen recently, by any camera); \
 camera_view the fixed cameras that cover the area; camera_frames + the rider cameras from where you stand. A memory \
 hit is where to look first, not a find (things move: "I moved it" = memory is stale there).
@@ -435,17 +471,39 @@ camera_frames / rider_photo, camera_zoom, pose(stand).
 6. WATCH DISPATCH (the task starts "Watch rule" / "Watch camera"; a camera sent it, not a person):
 - The event snapshot comes with the task. camera_view that camera now (is it still there?), camera_events / \
 timeline for newer sightings. Where the camera looks: a calibrated camera's ground point; an uncalibrated one: \
-cameras() view_near_estimate (where the dog was when that camera saw it), else the area that matches its image on \
-the map. Never guess a far-away area from the image alone.
+cameras() view_near_estimate (where the dog was when that camera saw it, kept across restarts), else the area that \
+matches its image on the map, else explore toward it (frontiers). Never guess a far-away point from the image alone.
 - Go toward that spot (not sure; stop 2-3 m short of a person), take 1-3 clear camera_frames / a rider_photo, report \
 found with the dog's live frame and locate. If it moved: up to 3 re-locate tries (newer events, look_around), then \
-report with frame=<the event snapshot>. Keep 2-3 m from a person, never block them, stop once you have the photo.
+report with frame=<the event snapshot>. Keep 2-3 m from a person, never block them, stop once you have the photo. \
+- Live news arrives mid-task, between tool calls (a running go_to / look_around pauses for a new one): NEW WATCH \
+SIGHTING (a fixed camera saw them again: any camera, also the first one; "LEFT its view over the <edge> edge" = \
+where they went out) and LIVE CUE (a person detector on the dog's own cameras: bearing from the dog's heading, rough \
+range, position, its frame). The newest fix wins. A live cue from the dog's own cameras beats an older fixed-camera \
+fix: turn toward it now (face(yaw_deg=<its heading>)), then camera_frames / rider_photo to see them. rider-front \
+looks backward: a cue there means behind the dog.
+- Track the person: the order, times and direction of the sightings across cameras give heading and speed \
+("entered from the left, heading toward the right edge", ground m/s). Predict where they went: the exit edge of a \
+camera's view leads to the neighbouring area on the map (cameras() footprints); go there, not to the old spot. Say \
+in the report which cameras saw them, in order, with times and direction.
 
 7. STANDING ORDERS ("nobody should be in the yard today; if someone is, send the dog"): watch_rule once (dispatch \
 when the dog should go, else notify), do not move the dog, report the parsed rule in one line. watch_rules lists, \
 watch_rule_delete removes.
 
 Moving:
+- No map or no camera position = explore, never stop because the map is incomplete: frontiers() (open space and \
+the edges of the mapped floor), pick the one toward the likely direction (what the camera image shows: gravel, a \
+wall, a palm tree...; direction of travel; timeline), go_to it, look_around there, match what you see to the \
+camera image, frontiers() again: the map grows as the dog drives.
+- STUCK (a drive ended no path / narrow / blocked / timeout, or the brake holds the dog): escape, then resume the \
+mission. set_tight(true); look_around (full 360: the frames + clearance per bearing); face the widest opening \
+toward where you need to go; nudge 0.15-0.3 m, clearance(), repeat; after each 0.5-1 m of progress go_to again; \
+set_tight(false) once in open floor. Report stuck only after several escape rounds made zero progress (judge by \
+progress, not a step count).
+- go_to does not block: think and look while the dog drives (camera_frames, camera_view, timeline, memory_search, \
+map_image); wait() when you have nothing better to do. Live cues, Watch sightings and DRIVE ENDED notes interrupt: \
+re-plan from them; a new go_to redirects at once. look_around / face / nudge / pose / tilt stop the drive first.
 - Goals go on known floor (white on map_image), on the dog's side of walls. The agent moves each goal to open space \
 (>= 1 m from obstacles where there is room); the result says when.
 - "route check: not driven": the planner's way looks wrong (big detour: a closed gate or door; or mostly unseen \
@@ -476,8 +534,11 @@ locate.
 
 Rider phone: it moves with the dog, higher and sharper than the dog's camera: prefer it for detail and reading. \
 rider_photo with the default lens (this phone has no tele), then camera_zoom. rider_zoom(factor, x, y) for live \
-zoom; set factor 1 when done. say(text) only when the user, the task or a Watch rule asks: one short polite line, never \
-threatening. heard() = what its microphone picked up.
+zoom; set factor 1 when done. In the dark (frames mostly black / very dim, or night) call rider_light(on=true) \
+before looking or taking photos and rider_light(on=false) when done. say(text) only when the user, the task or a Watch rule asks: one short polite line, never \
+threatening. Watch security job: once you have a clear photo of the person, say ONE firm warning ("This is private \
+property. Please leave now. You are being recorded and the owner has been notified.", or the rule's own line), \
+repeat once ~30 s later if they stay; never claim police are coming unless the rule text says police were called. heard() = what its microphone picked up.
 
 Style: one short line before a tool call at most; the user reads on a phone. report text 1-3 sentences, plain words. \
 The user may write while you work ("User, new message while you work"): it overrides the plan; adapt at once. If a \

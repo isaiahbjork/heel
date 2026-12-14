@@ -289,9 +289,36 @@ def test_backup_stops_when_hub_brake_engages():
     end = time.monotonic() + 10
     while not [m for m in h.moves if m[1] < 0] and time.monotonic() < end:
         time.sleep(0.01)
-    h.state["brake"] = {"active": True, "dir": "back", "nearest_m": 0.46}
+    h.state["brake"] = {"active": True, "dir": "back", "nearest_m": 0.46, "factor": 0.0, "stopped": True}
     wait_idle(rec)
     assert "stopped by the hub brake" in h.failed[0], h.failed[0]
+
+
+def test_backup_goes_on_while_the_brake_only_slows_it():
+    """12-13 10:57: rear free 0.95 m, the brake ramped the reverse to 91 % (active, not stopped): the back-up gave up
+    at 0.00 m. Only `stopped` ends it now."""
+    h = FakeHost([], cm=hallway(1.0, block_x=1.5))
+    rec = make(h)
+    h.state["brake"] = {"active": True, "dir": "back", "nearest_m": 0.95, "factor": 0.91, "stopped": False}
+    rec.begin("planner gave up")
+    wait_idle(rec)
+    assert not any("stopped by the hub brake" in f for f in h.failed), h.failed
+    assert [m for m in h.moves if m[1] < 0]
+
+
+def test_brake_info_stopped_only_within_the_stop_distance():
+    import numpy as np
+
+    from go2hub import brake as B
+    b = B.Brake()
+    b.pose, b.fresh, b.now = {"x": 0.0, "y": 0.0, "yaw": 0.0}, True, 0.0
+    b.grid.occupied_points = lambda now, x, y, r: np.array([[-0.35 - 0.08 - 0.95, 0.0]])
+    b.grid.unknown_points = lambda now, x, y, r: np.zeros((0, 2))
+    b.limit(-0.15, 0.0, 0.0)
+    assert b.info.active and not b.info.stopped and 0.5 < b.info.factor < 1.0, b.info
+    b.grid.occupied_points = lambda now, x, y, r: np.array([[-0.35 - 0.08 - 0.30, 0.0]])
+    b.limit(-0.15, 0.0, 0.0)
+    assert b.info.stopped and b.info.as_dict()["stopped"] is True
 
 
 def test_time_cap():

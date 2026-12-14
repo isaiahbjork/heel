@@ -296,3 +296,40 @@ struct DogAudioButtons: View {
         .accessibilityLabel(label)
     }
 }
+
+
+/// Flashlight: tap = rider phone light on / off; long press = brightness and the dog's own LEDs.
+struct RiderLightButton: View {
+    @Environment(HubClient.self) private var hub
+
+    var body: some View {
+        if let cam = hub.state.cameras.first(where: { $0.isRiderBack }) {
+            let on = cam.torchOn
+            Button { hub.sendRiderTorch(!on) } label: {
+                Image(systemName: on ? "flashlight.on.fill" : "flashlight.off.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(on ? Tone.warning.fg : Tok.textPrimary)
+                    .frame(width: 40, height: 40)
+                    .glassPanel(Circle(), interactive: true)
+                    .frame(width: DS.Layout.touchTarget, height: DS.Layout.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(hub.role != "pilot")
+            .accessibilityLabel(on ? "Rider light off" : "Rider light on")
+            .contextMenu {
+                Section("Rider light") {
+                    ForEach([0.25, 0.5, 1.0], id: \.self) { l in
+                        Button("\(Int(l * 100)) %") { hub.sendRiderTorch(true, level: l) }
+                    }
+                    Button("Off") { hub.sendRiderTorch(false) }
+                }
+                Section("Dog LEDs") {
+                    ForEach([10, 5, 0], id: \.self) { l in
+                        Button(l == 0 ? "Off" : "Brightness \(l)") { hub.sendDogLight(l) }
+                    }
+                }
+            }
+        }
+    }
+}

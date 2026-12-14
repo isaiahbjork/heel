@@ -59,6 +59,19 @@ rule lives in the hub.
   the dog and the cameras saw. Spatial memory stores frames from every camera (dog, rider phone, Watch). No step,
   viewpoint or model-call caps: a task runs until it is done or someone presses Stop; the live cost is shown, and a
   cost cap is an optional env setting (`GO2AGENT_MAX_COST_USD`).
+- **Live awareness.** `go_to` no longer blocks: it returns "driving" and Claude keeps thinking, then `wait()`s for
+  arrival, news or a timeout. While a task runs, the hub runs a person detector (Watch's `/api/detect`) on the dog's
+  and the rider phone's cameras and pushes live person cues (bearing, range, position; two consecutive hits needed),
+  backfills the last 20 min of dog / rider memory frames in the background, and feeds a newer Watch sighting into the
+  running Watch job as live news (`go2hub/personcues.py`). A Watch security job may say one firm trespass warning
+  after the photo (at most two lines; never claims police unless the rule says so).
+- **Getting unstuck.** An escape procedure after a stuck drive, clearance in 12 sectors (also in `look_around`),
+  `frontiers()` to explore the edge of the known floor when the map is thin or a camera's position is unknown, and a
+  report guard that asks for one escape try before giving up. Camera view points the agent learns are kept across
+  hub restarts (`go2hub/camviews.py`); a camera's view estimate counts the detector's mislabels of the Go2 as dog
+  sightings. The hub brake reports a real `stopped`, so DimOS recovery's back-up no longer gives up early.
+- **Light.** The rider phone's torch as a flashlight (Drive and rider full screen; level kept across lens switches;
+  the agent's `rider_light` in the dark) and the Go2's own LED brightness (UNVERIFIED on the dog).
 - **30 fps, no caps.** Cameras pass every frame at full size by default; a client asks for a smaller or slower copy
   only for thumbnails.
 - **3D Go2 model.** A rigged, decimated Unitree Go2 (MuJoCo Menagerie, BSD-3) stands in the LiDAR views of the

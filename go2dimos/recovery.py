@@ -170,6 +170,15 @@ def rear_clear_costmap(cm, pose, dist: float, v: float) -> tuple[bool, str]:
     return True, "clear"
 
 
+def _brake_stopped(b: dict) -> bool:
+    """The hub brake holds the motion (not merely slows / caps it). Hubs before go2escape send no `stopped`: then
+    active within the reverse stop distance (+5 cm) counts."""
+    if "stopped" in b:
+        return bool(b["stopped"])
+    near = b.get("nearest_m")
+    return bool(b.get("active")) and (near is None or near <= 0.50)
+
+
 def rear_clear_hub(probe: dict | None, dist: float) -> tuple[bool, str]:
     """The hub brake's verdict on a reverse twist (brake_probe_result). Clear only if the brake sees the rear
     (not unknown/stale) and the free length behind exceeds dist + the brake's reverse stop distance."""
@@ -472,7 +481,7 @@ class Recovery:
                 if moved >= c.backup_m:
                     return "ok"
                 b = (self.host.hub_state() or {}).get("brake") or {}
-                if b.get("active") and time.monotonic() - t_start > 0.3:
+                if _brake_stopped(b) and time.monotonic() - t_start > 0.3:
                     return f"stopped by the hub brake ({b.get('dir')}, {b.get('nearest_m')} m) after {moved:.2f} m"
                 ok, why = rear_clear_costmap(self.host.costmap(), p, max(0.05, c.backup_m - moved), c.backup_v)
                 if not ok:

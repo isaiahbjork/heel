@@ -42,13 +42,17 @@ def set_tight(on: bool) -> None:
 
 @dataclass
 class BrakeInfo:
-    active: bool = False
+    active: bool = False  # the brake changed the command at all (slowed, capped or stopped)
     nearest_m: float | None = None
     dir: str | None = None  # front | back | left | right | stale | unknown
+    factor: float = 1.0  # output speed / commanded speed (1 = untouched)
+    stopped: bool = False  # the brake holds the motion: within the stop distance (factor ~0)
 
     def as_dict(self):
+        # go2escape 12-13: DimOS recovery read `active` as "stopped" and gave up its back-up at 0.00 m while the brake
+        # was only slowing it (rear free 0.95 m, ramp 0.91, reverse cap 0.25 m/s). `stopped` is the real stop.
         return {"active": self.active, "nearest_m": None if self.nearest_m is None else round(self.nearest_m, 2),
-                "dir": self.dir}
+                "dir": self.dir, "factor": round(self.factor, 3), "stopped": self.stopped}
 
 
 def ramp(d: float, stop: float) -> float:
@@ -196,7 +200,8 @@ class Brake:
         if out > cap:
             out = cap
         f = out / v
-        self.info = BrakeInfo(active=f < 0.999, nearest_m=None if math.isinf(d) else d, dir=direction)
+        self.info = BrakeInfo(active=f < 0.999, nearest_m=None if math.isinf(d) else d, dir=direction, factor=f,
+                              stopped=f < 0.02)
         return vx * f, vy * f, wz
 
 

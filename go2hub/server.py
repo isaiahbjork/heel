@@ -178,8 +178,13 @@ class Hub:
         self.dimos_proc = None
         # camera memory: frame store + embeddings, coverage grid, tagged places (go2hub/memory.py)
         self.memory = Memory(self)
+        from .camviews import CamViews
+        from .memory import MEM_DIR
+        self.camviews = CamViews(self, MEM_DIR)  # learned fixed-camera view points, kept across restarts (go2escape)
         # Claude agent relay (PROTOCOL.md "Memory + agent"; go2hub/agenthook.py); agent.proc set by __main__
         self.agent = AgentHook(self)
+        from .personcues import PersonCues
+        self.cues = PersonCues(self)  # person detector on the dog-mounted cameras while a task runs (go2live)
         from .cameras import Cameras
         from .reports import Reports
         self.reports = Reports(self)  # per-task report bundles (go2hub/reports.py)
@@ -221,6 +226,7 @@ class Hub:
         self.jpeg_seq += 1
         self.m_video.hit()
         self.memory.on_video(jpeg)
+        self.cues.feed("dog", jpeg, name="dog camera")
         asyncio.get_running_loop().create_task(self._notify_video())
 
     async def _notify_video(self):
@@ -341,6 +347,7 @@ class Hub:
             "phone": self.phone.summary(),
             "map": self.map.summary(),
             "memory": self.memory.summary(),
+            "cues": self.cues.summary(),
             "dimos_proc": self.dimos_info(),
             "agent": self.agent.summary(),
             "cameras": self.cameras.summary(),
@@ -630,6 +637,7 @@ class Hub:
                     self.map.save(str(name), mp)
                     self.map.version += 1
                 self.memory.on_map_saved(str(name))
+                self.camviews.on_map_saved(str(name))
                 result("save", True)
             except (ValueError, OSError) as e:
                 result("save", False, str(e))
@@ -681,6 +689,7 @@ class Hub:
 
     async def stop_loops(self):
         await self.cameras.close()
+        await self.cues.close()
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -1324,6 +1333,7 @@ class Hub:
         a.add_routes(self.audio.routes())
         a.add_routes(self.reports.routes())
         self.memory.routes(a)
+        self.camviews.routes(a)
         # Mac cockpit (go2cockpit lane): GET / -> web/index.html, assets under /web/
         from pathlib import Path
         web_dir = Path(__file__).parent / "web"

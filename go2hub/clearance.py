@@ -5,6 +5,7 @@ obstacle memory (memgrid: every LiDAR frame, 60 s memory, low objects included),
   side clearance touches a remembered obstacle (`free_m`), and how far the brake lets it drive before it stops
   (`drive_m` = free_m - stop distance: 0.35 m forward and sideways, 0.45 m reversing; Tight 0.15 / 0.30 m).
 - headings -60/-30/0/+30/+60 deg: free_m walking straight after turning to that heading (+ = left).
+- sectors: the same for 12 bearings all round (0, 30, ... 180, -150 ... -30), null = free beyond RANGE_M.
 - turn_in_place: the footprint sweeps a 0.38 m radius when it spins; DimOS's planner wants ~0.8 m diameter (0.40 m
   radius) free. The hub brake never blocks pure rotation; DimOS planning does.
 - nearest: the closest remembered obstacle cell to the body edge, and on which side.
@@ -22,6 +23,7 @@ from . import brake as B
 RANGE_M = 3.0
 TURN_NEED_R = 0.40  # DimOS: ~0.8 m diameter to rotate in place
 HEADINGS = (-60, -30, 0, 30, 60)
+SECTORS = (0, 30, 60, 90, 120, 150, 180, -150, -120, -90, -60, -30)  # bearings from the heading, + = left
 DIMOS_BODY = {"normal": 0.45, "tight": 0.36}  # planner body width, m (go2recover: gives up in gaps under ~0.5 m)
 
 
@@ -47,6 +49,8 @@ def compute(grid, pose: dict, now: float | None = None, tight: bool = False, fre
         f = _free(pts, pose, vx, vy)
         out[name] = {"free_m": f, "drive_m": None if f is None else round(max(0.0, f - stop[name]), 2)}
     out["headings"] = {f"{h:+d}" if h else "0": _free(pts, pose, 1, 0, math.radians(h)) for h in HEADINGS}
+    # go2escape 12-13: all the way round, so a boxed-in dog can pick the widest opening without guessing
+    out["sectors"] = [{"bearing_deg": b, "free_m": _free(pts, pose, 1, 0, math.radians(b))} for b in SECTORS]
     # spin radius: obstacle cells from the body centre
     corner = math.hypot(B.HALF_LEN, B.HALF_WID)
     if len(pts):

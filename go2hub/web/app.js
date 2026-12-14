@@ -1032,7 +1032,20 @@ function syncAudio() {
   tb.classList.add("talking");
   tb.setAttribute("aria-pressed", String(AUD.talking));
   tb.textContent = AUD.talking ? "Talking · tap to stop" : "Talk";
+  // rider flashlight (POST /rider/torch): shown when a rider back camera is on the hub
+  const back = ((st.cameras) || []).find((c) => c.kind === "phone" && c.meta && c.meta.position === "back");
+  const lt = $("lightBtn"), on = !!(back && back.meta.torch && back.meta.torch.on);
+  lt.hidden = !back;
+  if (back) { $("audioBar").hidden = false; }
+  lt.setAttribute("aria-pressed", String(on));
+  lt.textContent = on ? "Light on" : "Light";
 }
+$("lightBtn").addEventListener("click", async () => {
+  const back = ((S.state && S.state.cameras) || []).find((c) => c.kind === "phone" && c.meta && c.meta.position === "back");
+  const on = !!(back && back.meta.torch && back.meta.torch.on);
+  const r = await riderPost("/rider/torch", { on: !on });
+  if (!r.ok) flashHint(r.status === 403 ? "Pair as pilot to use the light" : (r.error || "Light not switched"));
+});
 $("listenBtn").addEventListener("click", toggleListen);
 $("talkBtn").addEventListener("click", toggleTalk);
 

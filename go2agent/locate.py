@@ -679,3 +679,70 @@ def perimeter_viewpoints(cloud: dict | None, dog, occ: Occ | None = None, max_n:
     vps = [{"n": n, **{k2: v for k2, v in c.items() if k2 not in ("j", "i")}} for n, c in enumerate(order, 1)]
     return {"viewpoints": vps, "boundary_m": round(total * PER_RES, 1),
             "covered_frac": round(1.0 - float(todo.sum()) / total, 2), "walk_total_m": round(walk_total, 1)}
+
+
+FR_MIN_M = 0.6  # a frontier shorter than this (m of edge) is noise
+FR_CLEAR_M = 0.40  # frontier targets keep this from obstacles (DimOS body)
+
+
+def frontiers(cloud: dict | None, dog, occ: Occ | None = None, floor=None, max_n: int = 8) -> dict | None:
+    """Exploration targets (go2escape 12-13: no map / no camera position = explore, never stall): reachable
+    edges of the known floor that border never-seen space (frontiers), each as a goal on known floor
+    >= FR_CLEAR_M from obstacles. dog = (x, y, yaw). -> {frontiers: [{x, y, bearing_deg (from the dog's heading, +
+    left), heading_deg (odom), dist_m, walk_m, size_m}], known_floor_m2} biggest-nearest first, or None (no floor)."""
+    fl = floor if floor is not None else floor_known(cloud)
+    if not fl:
+        return None
+    k = PER_RES / 0.1
+    cells = {(int(math.floor(i / k)), int(math.floor(j / k))) for i, j in fl}
+    ii = np.array([c[0] for c in cells])
+    jj = np.array([c[1] for c in cells])
+    i0, j0 = int(ii.min()) - 3, int(jj.min()) - 3
+    w, h = int(ii.max()) - i0 + 4, int(jj.max()) - j0 + 4
+    if w * h > 600 * 600:
+        return None
+    F = np.zeros((h, w), bool)
+    F[jj - j0, ii - i0] = True
+    F = _erode(_dilate(F))
+    ox, oy = i0 * PER_RES, j0 * PER_RES
+    O = np.zeros((h, w), bool)
+    if occ is not None:
+        jo, io = np.nonzero(occ.occ)
+        cx, cy = occ.ox + (io + 0.5) * occ.res, occ.oy + (jo + 0.5) * occ.res
+        a = np.floor((cx - ox) / PER_RES).astype(int)
+        b = np.floor((cy - oy) / PER_RES).astype(int)
+        ok = (a >= 0) & (b >= 0) & (a < w) & (b < h)
+        O[b[ok], a[ok]] = True
+    unknown = ~F & ~O
+    dO = _chamfer(O, PER_RES) if O.any() else np.full((h, w), np.inf)
+    free = F & ~O & (dO >= FR_CLEAR_M)
+    walk_free = F & ~O & (dO >= 0.25)
+    # the dog's cell (or the nearest walkable one)
+    di, dj = int(math.floor((dog[0] - ox) / PER_RES)), int(math.floor((dog[1] - oy) / PER_RES))
+    wj, wi = np.nonzero(walk_free)
+    if not len(wj):
+        return {"frontiers": [], "known_floor_m2": round(float(F.sum()) * PER_RES ** 2, 1)}
+    q = int(np.argmin((wj - dj) ** 2 + (wi - di) ** 2))
+    walk = _walk(walk_free, (int(wj[q]), int(wi[q])), PER_RES)
+    edge = free & _dilate(unknown) & np.isfinite(walk)
+    lab, sizes = _components(_dilate(edge) & free & np.isfinite(walk))
+    out = []
+    for n, size in enumerate(sizes):
+        m = (lab == n) & edge
+        if not m.any():
+            continue
+        size_m = float(m.sum()) * PER_RES
+        if size_m < FR_MIN_M:
+            continue
+        cj, ci = np.nonzero(m)
+        mx, my = ox + (ci.mean() + 0.5) * PER_RES, oy + (cj.mean() + 0.5) * PER_RES
+        p = int(np.argmin((ox + (ci + 0.5) * PER_RES - mx) ** 2 + (oy + (cj + 0.5) * PER_RES - my) ** 2))
+        x, y = ox + (ci[p] + 0.5) * PER_RES, oy + (cj[p] + 0.5) * PER_RES
+        hd = math.atan2(y - dog[1], x - dog[0])
+        x, y = float(x), float(y)
+        out.append({"x": round(x, 2), "y": round(y, 2),
+                    "bearing_deg": round(math.degrees(math.remainder(hd - dog[2], 2 * math.pi))),
+                    "heading_deg": round(math.degrees(hd)), "dist_m": round(math.hypot(x - dog[0], y - dog[1]), 1),
+                    "walk_m": round(float(walk[cj[p], ci[p]]), 1), "size_m": round(size_m, 1)})
+    out.sort(key=lambda f: -f["size_m"] / (1.0 + f["walk_m"]))
+    return {"frontiers": out[:max_n], "known_floor_m2": round(float(F.sum()) * PER_RES ** 2, 1)}

@@ -259,3 +259,32 @@ def test_rider_h264_passthrough():
             await sess.close()
             await srv.close()
     asyncio.run(go())
+
+
+def test_rider_torch_and_dog_light():
+    async def go():
+        hub, srv, sess, connect = await rig()
+        try:
+            pilot = await connect("pilot", "iPhone")
+            rider = await connect("rider", "Back")
+            await rider.send(t="rider_hello", name="Dog", cams=["back"], lens="wide", rotation=0)
+            assert await until(lambda: "rider-dog-back" in hub.cameras.cams)
+            async with sess.post(srv.make_url("/rider/torch"), json={"on": True, "level": 0.5}) as r:
+                assert (await r.json())["riders"] == 1
+            await pilot.send(t="rider_torch", on=False)
+            assert await until(lambda: len(rider.of("rider_torch")) == 2)
+            assert rider.of("rider_torch")[0] == {"t": "rider_torch", "on": True, "level": 0.5}
+            assert rider.of("rider_torch")[1] == {"t": "rider_torch", "on": False}
+            async with sess.post(srv.make_url("/rider/torch"), json={"on": "yes"}) as r:
+                assert r.status == 400
+            await rider.send(t="rider_status", torch={"on": True, "level": 0.5}, zoom=1)
+            assert await until(lambda: hub.cameras.cams["rider-dog-back"].info()["meta"].get("torch") == {"on": True, "level": 0.5})
+            async with sess.post(srv.make_url("/dog/light"), json={"level": 11}) as r:
+                assert (await r.json())["ok"] is False
+            await pilot.send(t="dog_light", level=5)  # sim hub: no real dog link to light
+            assert await until(lambda: pilot.of("dog_light_result"))
+            assert pilot.of("dog_light_result")[0]["level"] == 5
+        finally:
+            await sess.close()
+            await srv.close()
+    asyncio.run(go())

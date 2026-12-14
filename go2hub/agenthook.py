@@ -21,6 +21,9 @@ the hub WS as role "agent" (paired with the code, at most one). The hub:
   `{"t":"agent_nudge_result", id, ok, reason, moved:[fwd, left], turned, brake}`;
 - answers the agent's `{"t":"clearance", req}` with `{"t":"clearance_result", req, ...}` (go2hub/clearance.py:
   distances from the brake's obstacle memory, read-only);
+- pushes the agent live person cues from the dog-mounted cameras while its task is armed (`agent_cue`,
+  go2hub/personcues.py); a Watch `agent_task` with `update: true` is only ever live news for Watch's own running job
+  (no job: failed "no running Watch job for this update", never a new task);
 - drops every other message from the agent (no move, action, take_control, settings, clear_estop). Memory messages
   (`memory_query`, `tag_place`, ...) fall through to the memory handlers.
 """
@@ -254,8 +257,18 @@ class AgentHook:
             if role not in ("pilot", "watch"):
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "pair this phone as pilot first" if s.code_required else "pilots only"})
+            elif role == "watch" and self.armed and self.task_src == cid and self.cid:
+                # Watch's own job is running and a camera saw them again (they moved to another camera): live news
+                # for that task, never a second task
+                log.info("watch update %s for task %s: %s", m.get("id"), self.task_id, text[:120])
+                hub._push(self.cid, {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat,
+                                     "from": hub._name(cid), "role": role, "watch_update": True})
+            elif role == "watch" and m.get("update"):
+                # live news for a Watch job that is no longer running (go2live): never a new task
+                hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
+                                "text": "no running Watch job for this update"})
             elif role == "watch" and self.armed:
-                # a camera never queues into or interrupts a running task (a person's or another camera's)
+                # a camera never queues into or interrupts a person's running task
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "busy with another task"})
             elif not self.cid:
@@ -283,6 +296,9 @@ class AgentHook:
                 self.armed, self.task_id, self.armed_at = True, m.get("id"), time.monotonic()
                 self.task_chat = chat
                 self.task_src = cid
+                cues = getattr(hub, "cues", None)
+                if cues is not None:
+                    cues.task_started()  # scan the recent dog / rider frames for people (go2hub/personcues.py)
                 hub._push(self.cid, {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat,
                                      "from": hub._name(cid), "role": role})  # role "watch" = a camera asked
             return True

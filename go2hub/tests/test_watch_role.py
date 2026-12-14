@@ -69,10 +69,12 @@ def test_watch_sends_task_and_is_fenced():
             at = agent.of("agent_task")[0]
             assert at["id"] == "w-1" and at["from"] == "Watch" and at["role"] == "watch" and "cat" in at["text"]
             assert hub.agent.armed and hub.agent.task_src is not None
-            # a second camera task while busy: refused, never queued into the running chat
-            await watch.send(t="agent_task", id="w-2", chat="watch-1", text="again")
-            assert await until(lambda: any(e.get("id") == "w-2" and e["kind"] == "failed" for e in watch.of("agent_event")))
-            assert len(agent.of("agent_task")) == 1
+            # a newer sighting while Watch's own job runs (they moved to another camera): live news for that job
+            await watch.send(t="agent_task", id="w-2", chat="watch-2", text="Watch camera Back yard saw a person")
+            assert await until(lambda: len(agent.of("agent_task")) == 2)
+            up = agent.of("agent_task")[1]
+            assert up["id"] == "w-2" and up["watch_update"] is True and up["role"] == "watch"
+            assert hub.agent.armed and hub.agent.task_id == "w-1"
             # events reach the camera
             await agent.send(t="agent_event", id="w-1", kind="say", text="walking over")
             assert await until(lambda: any(e.get("kind") == "say" for e in watch.of("agent_event")))
@@ -82,8 +84,12 @@ def test_watch_sends_task_and_is_fenced():
             assert not hub.agent.armed
             # but not a person's task
             await pilot.send(t="agent_task", id="p-1", text="go to the door")
-            assert await until(lambda: len(agent.of("agent_task")) == 2)
-            assert agent.of("agent_task")[1]["role"] == "pilot"
+            assert await until(lambda: len(agent.of("agent_task")) == 3)
+            assert agent.of("agent_task")[2]["role"] == "pilot"
+            # a camera never queues into a person's task
+            await watch.send(t="agent_task", id="w-3", chat="watch-3", text="again")
+            assert await until(lambda: any(e.get("id") == "w-3" and e["kind"] == "failed" for e in watch.of("agent_event")))
+            assert len(agent.of("agent_task")) == 3
             await watch.send(t="agent_cancel")
             assert await until(lambda: any("own task" in (e.get("text") or "") for e in watch.of("agent_event")))
             assert hub.agent.armed and len(agent.of("agent_cancel")) == 1

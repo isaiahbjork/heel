@@ -124,6 +124,7 @@ final class RiderSession {
     var front: (w: Int, h: Int)?
     var rotation = 90
     var zoom = 1.0
+    var torch: (on: Bool, level: Float) = (false, 1)
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
     var fps = 0
     var kbps = 0
@@ -302,7 +303,8 @@ final class RiderSession {
         link.sendJSON(["t": "rider_status", "battery": Double(battery), "thermal": thermalLabel, "fps": fps,
                        "res": res.rawValue, "max_res": maxRes.rawValue, "lens": lens.rawValue, "codec": "h264",
                        "kbps": kbps, "auto": autoNote ?? "", "zoom": zoom,
-                       "crop": ["x": crop.minX, "y": crop.minY, "w": crop.width, "h": crop.height]])
+                       "crop": ["x": crop.minX, "y": crop.minY, "w": crop.width, "h": crop.height],
+                       "torch": ["on": torch.on, "level": Double(torch.level)]])
     }
 
     private func setStep(_ r: RiderRes, note: String?) {
@@ -407,6 +409,13 @@ final class RiderSession {
                 }
                 if let l = (o["lens"] as? String).flatMap(RiderLens.init(rawValue:)), let c = cap, let b = c.base(of: l) {
                     await applyZoom(c, b, 0.5, 0.5)
+                }
+            case "rider_torch":
+                if let c = cap {
+                    let on = o["on"] as? Bool == true
+                    let level = (o["level"] as? NSNumber)?.floatValue ?? 1
+                    let r = await Task.detached { c.setTorch(on, level: level) }.value
+                    torch = (r.0, r.1)
                 }
             case "rider_zoom":
                 if let f = (o["factor"] as? NSNumber)?.doubleValue, let c = cap {
@@ -582,6 +591,7 @@ struct RiderView: View {
                     .font(TypeScale.numeral)
                     .foregroundStyle(rider.thermal == .critical ? Tone.critical.fg : rider.thermal == .serious ? Tone.warning.fg : Tok.textOnScrim)
                 Text(rider.speaker.label).font(TypeScale.caption).foregroundStyle(Tok.textTertiary)
+                if rider.torch.on { Text("Light on \(Int(rider.torch.level * 100)) %").font(TypeScale.caption).foregroundStyle(Tone.warning.fg) }
                 if let n = rider.micNote { Text(n).font(TypeScale.caption).foregroundStyle(Tone.warning.fg) }
                 if rider.listeners { Text("Someone is listening").font(TypeScale.caption).foregroundStyle(Tone.success.fg) }
                 if let f = rider.talkFrom { Text("\(f) is talking").font(TypeScale.caption).foregroundStyle(Tone.success.fg) }

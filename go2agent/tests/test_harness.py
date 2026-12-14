@@ -161,7 +161,7 @@ def test_no_path_at_a_gap_narrower_than_the_body_says_so():
         def script(i, m, k):
             if i == 0:
                 return Reply(tool("go_to", x=3.0, y=0.0, sure=True))
-            res["go_to"] = " ".join(last_results(m))
+            res.setdefault("go_to", " ".join(last_results(m)))  # a 2nd call answers the escape reminder
             return Reply(tool("report", text="no way"))
         await _run(hub, script)
         assert hub.tights == [] and len(hub.goals) == 1
