@@ -1334,6 +1334,8 @@ class Hub:
         a.add_routes(self.reports.routes())
         self.memory.routes(a)
         self.camviews.routes(a)
+        from . import bench as _bench
+        _bench.routes(self, a)
         # Mac cockpit (go2cockpit lane): GET / -> web/index.html, assets under /web/
         from pathlib import Path
         web_dir = Path(__file__).parent / "web"

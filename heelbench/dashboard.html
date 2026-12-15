@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heelbench</title>
+<style>
+:root{--bg:#0e0f11;--card:#17191c;--line:#2a2d32;--fg:#e8e9eb;--dim:#9a9fa7;--ok:#3ecf8e;--bad:#f0616d;--warn:#f5b84a;--acc:#5b9cff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;margin:0}.pill{padding:2px 8px;border-radius:99px;background:var(--line);font-size:12px}
+main{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;padding:16px;max-width:1400px;margin:auto}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.card h2{font-size:13px;margin:0 0 12px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.vids{display:grid;grid-template-columns:1fr 1fr;gap:8px}.vids img{width:100%;border-radius:8px;background:#000;aspect-ratio:16/9;object-fit:cover}
+.vids div{font-size:12px;color:var(--dim)}
+label{display:block;font-size:12px;color:var(--dim);margin:8px 0 4px}
+input,select,textarea{width:100%;background:#0b0c0e;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px}
+button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer}
+button.stop{background:var(--bad)}button.ghost{background:var(--line)}button:disabled{opacity:.4}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
+.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.stats div{background:#0b0c0e;border-radius:8px;padding:8px}.stats span{display:block;font-size:11px;color:var(--dim)}
+.log{max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace}
+.log div{padding:4px 0;border-bottom:1px solid var(--line);white-space:pre-wrap}.log b{color:var(--acc)}
+.check li{margin:6px 0}.truth{color:var(--warn);font-weight:600}
+.gate{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}
+.gate label{display:flex;gap:8px;align-items:center;color:var(--fg);font-size:14px}.gate input{width:auto}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:6px}.photos img{width:100%;border-radius:6px;cursor:zoom-in}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:6px;border-bottom:1px solid var(--line);text-align:left}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.msg{color:var(--warn);margin-top:8px}
+.answer{white-space:pre-wrap;background:#0b0c0e;border-radius:8px;padding:10px}
+</style>
+</head>
+<body>
+<header><h1>Heelbench</h1><span class="pill" id="phase">…</span><span class="pill" id="hub">hub …</span></header>
+<main>
+<section>
+  <div class="card"><h2>Live</h2>
+    <div class="vids">
+      <div><img id="vdog" alt="dog camera">Dog camera</div>
+      <div><img id="vrf" alt="rider front">Rider front</div>
+      <div><img id="vrb" alt="rider back">Rider back</div>
+      <div><img id="vby" alt="back yard">Back yard (you only; the agent can't see it)</div>
+    </div>
+  </div>
+  <div class="card" id="runcard"><h2>Run</h2><div id="runbody"></div><div class="msg" id="msg"></div></div>
+</section>
+<section>
+  <div class="card"><h2>Agent</h2><div class="log" id="log"><div style="color:var(--dim)">No run yet.</div></div></div>
+  <div class="card"><h2>Runs</h2><div id="runs"></div></div>
+</section>
+</main>
+<script>
+const H=location.hostname;
+document.getElementById('vdog').src=`http://${H}:8766/video.mjpeg`;
+document.getElementById('vrf').src=`http://${H}:8766/cameras/rider-rider-front/video.mjpeg?max_w=960`;
+document.getElementById('vrb').src=`http://${H}:8766/cameras/rider-rider-back/video.mjpeg?max_w=960`;
+document.getElementById('vby').src=`http://${H}:8790/video.mjpeg?camera=watch-back-yard`;
+let S=null, drew='', photosFor=null;
+const $=id=>document.getElementById(id);
+const api=(p,b)=>fetch(p,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{}).then(async r=>{if(!r.ok)alert(await r.text());return r});
+const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const mmss=s=>s==null?'–':`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+
+function renderRun(){
+  const p=S.phase, r=S.run||{}, b=$('runbody');
+  const key=p+'|'+(r.run||'');
+  if(p==='running'||p==='starting'){ // live part redrawn every tick
+    const lim=(r.setup?.limit_min||15)*60, u=r.live_usage||{};
+    b.innerHTML=`<div class="stats">
+      <div><span>Time</span><b class="big">${mmss(S.elapsed_s)}</b></div>
+      <div><span>Limit</span><b class="big">${mmss(lim)}</b></div>
+      <div><span>Cost</span><b class="big">$${(r.live?.cost_usd??0).toFixed?.(2)??r.live?.cost_usd}</b></div>
+      <div><span>Model calls</span><b class="big">${r.live?.calls??'–'}</b></div></div>
+      <p style="color:var(--dim)">Tokens in ${u.input??'–'} · cache read ${u.cache_read??'–'} · out ${u.output??'–'} · ${esc(r.setup?.model)} / ${esc(r.setup?.effort)}</p>
+      <p>Task sent once, no follow-ups: <i>${esc(r.task_text)}</i></p>
+      <button class="stop" onclick="if(confirm('Stop the agent? Counts as an intervention.'))api('/api/stop',{})">Operator stop</button>`;
+    drew=''; return;
+  }
+  if(key===drew) return; drew=key;
+  if(p==='idle'){
+    b.innerHTML=`<label>Gates (comma separated)</label><input id="gates" value="${esc(S.cfg.gates.join(','))}">
+      <div class="row"><div><label>Time limit (min)</label><input id="lim" type="number" value="${S.cfg.limit_min}"></div>
+      <div><label>Seed (blank = random)</label><input id="seed"></div></div><br>
+      <button onclick="api('/api/new',{gates:$('gates').value,limit_min:$('lim').value,seed:$('seed').value})">New lock-up run</button>`;
+  } else if(p==='setup'){
+    b.innerHTML=`<p><b>${esc(r.run)}</b> · seed ${r.seed} · cold start · Watch off for the agent</p>
+      <ol class="check"><li>Dog standing on the start mark: ${esc(r.setup.start)}</li>
+      ${Object.keys(r.truth).map(g=>`<li>${esc(g)} gate: <select data-truth="${esc(g)}" style="width:auto">${[['open','Open'],['closed_locked','Closed + locked'],['closed_unlocked','Closed, no lock'],['closed_lock_hanging_open','Closed, lock hanging open']].map(([v,l])=>`<option value="${v}"${r.truth[g]===v?' selected':''}>${l}</option>`).join('')}</select> <span style="color:var(--dim)">(set it to match)</span></li>`).join('')}
+      <li>Nobody near the gates. Phone + controller ready (you keep the controls).</li></ol>
+      <div class="row"><div><label>Battery % (blank = from the dog)</label><input id="bat"></div>
+      <div><label>Light</label><select id="light"><option>day</option><option>dusk</option><option>night</option></select></div></div>
+      <label>Anything unusual</label><input id="notes" placeholder="wind, people, pets…"><br><br>
+      <div class="row"><button onclick="api('/api/start',{battery:$('bat').value,light:$('light').value,notes:$('notes').value,truth:Object.fromEntries([...document.querySelectorAll('select[data-truth]')].map(x=>[x.dataset.truth,x.value]))})">Start (clears the map + memory)</button>
+      <button class="ghost" onclick="api('/api/cancel',{})">Cancel</button></div>`;
+  } else if(p==='scoring'){
+    const res=r.result||{};
+    b.innerHTML=`<p>Ended: <b>${esc(res.end)}</b>${res.timeout?' (time limit)':''}${res.operator_stop?' (operator stop)':''} · ${mmss(res.elapsed_s)} · $${res.cost_usd??'–'}</p>
+      <label>Agent's answer</label><div class="answer">${esc(res.answer||'(none)')}</div>
+      ${Object.entries(r.truth_text).map(([g,t])=>`<div class="gate"><b>${esc(g)}</b> · truth: <span class="truth">${esc(t)}</span>
+        ${['found','open_closed','lock','evidence'].map(k=>`<label><input type="checkbox" data-g="${esc(g)}" data-k="${k}"> ${({found:'Found / reported this gate',open_closed:'Open/closed correct',lock:'Locked/unlocked correct',evidence:'A photo shows the lock state'})[k]}</label>`).join('')}</div>`).join('')}
+      <div class="gate"><label><input type="checkbox" id="docked"> Back at the start mark without help (recorded, not part of pass)</label>
+      <label><input type="checkbox" id="touched"> I touched the controls / e-stop</label></div>
+      <label>Notes</label><input id="snotes"><br><br><button onclick="submitScore()">Save score</button>
+      <h2 style="margin-top:16px">Photos from the run</h2><div id="photos">loading…</div>`;
+    loadPhotos(r.run);
+  }
+}
+function submitScore(){
+  const gates={};document.querySelectorAll('input[data-g]').forEach(i=>{(gates[i.dataset.g]??={})[i.dataset.k]=i.checked});
+  api('/api/score',{gates,docked:$('docked').checked,touched:$('touched').checked,notes:$('snotes').value}).then(loadRuns);
+}
+async function loadPhotos(rid){
+  const d=await (await fetch('/api/photos/'+rid)).json();
+  const g=a=>a.map(p=>`<a href="/files/${p}" target="_blank"><img loading="lazy" src="/files/${p}"></a>`).join('');
+  $('photos').innerHTML=(d.evidence.length?`<p><b>Agent's evidence (report photos)</b></p><div class="photos">${g(d.evidence)}</div>`:'<p style="color:var(--warn)">The agent attached no evidence photos.</p>')
+    +`<details style="margin-top:8px"><summary>All frames from the run (${d.all.length})</summary><div class="photos">${g(d.all)}</div></details>`;
+}
+async function loadRuns(){
+  const d=await (await fetch('/api/runs')).json();
+  $('runs').innerHTML=d.runs.length?`<table><tr><th>Run</th><th>Result</th><th>Time</th><th>Cost</th><th>Model</th></tr>${d.runs.map(r=>`<tr><td>${esc(r.run)}</td><td class="${r.passed?'ok':'bad'}">${r.passed==null?'unscored':r.passed?'PASS':'FAIL'}</td><td>${mmss(r.elapsed_s)}</td><td>$${r.cost_usd??'–'}</td><td>${esc(r.model)}</td></tr>`).join('')}</table>`:'<span style="color:var(--dim)">No runs yet.</span>';
+}
+function renderLog(){
+  const ev=S.events||[];
+  if(!ev.length) return;
+  const el=$('log'), atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-20;
+  el.innerHTML=ev.map(e=>`<div><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
+  if(atBottom) el.scrollTop=el.scrollHeight;
+}
+async function tick(){
+  try{
+    S=await (await fetch('/api/state')).json();
+    $('phase').textContent=S.phase;
+    const h=S.hub||{};$('hub').textContent=h.link?`dog linked · ${h.battery_pct??'?'}%`:'dog not linked';
+    $('hub').style.background=h.link?'#1d4d36':'#5a2a2f';
+    $('msg').textContent=S.msg||'';
+    renderRun();renderLog();
+  }catch(e){$('phase').textContent='dashboard offline'}
+}
+setInterval(tick,1000);tick();loadRuns();
+</script>
+</body>
+</html>

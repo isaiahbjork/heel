@@ -68,8 +68,31 @@ def test_known_floor_route_drives_through_unknown_edge_pauses():
     assert Agent._leg_or_stop(None, {"sure": False}, rc) is None  # 16:23 patio: 8 pauses for nothing
     floor_half = {(i, j) for i in range(-5, 70) for j in range(-5, 5)}
     rc = locate.route_check(path, (12.0, 0.0), None, floor_half)
-    leg = Agent._leg_or_stop(None, {"sure": False}, rc)
+    # heelbench 12-14: exploring drives on into never-seen floor (no pause at the edge) ...
+    assert Agent._leg_or_stop(None, {"sure": False}, rc) is None
+    # ... and with GO2AGENT_EXPLORE_UNSEEN=0 the old pause at the unknown edge is back
+    import go2agent.agent as am
+    old, am.EXPLORE_UNSEEN = am.EXPLORE_UNSEEN, False
+    try:
+        leg = Agent._leg_or_stop(None, {"sure": False}, rc)
+    finally:
+        am.EXPLORE_UNSEEN = old
     assert leg is not None and leg["why"] in ("unknown edge", "max") and leg["x"] <= 7.1, rc["legs"]
+
+
+def test_explore_goal_into_unseen_floor_is_not_pulled_back():
+    """heelbench 12-14: frontier goals were snapped 0.4-1 m back onto seen floor, so the dog crept edge to edge."""
+    floor = {(i, j) for i in range(-10, 20) for j in range(-10, 10)}  # seen floor x -1..2
+    walls = locate.Occ(np.zeros((200, 200), bool), 0.05, -5.0, -5.0)  # nothing seen in the way
+    s = locate.snap_goal((4.0, 0.0), walls, floor, dog=(0.0, 0.0), walls=walls, explore=True)
+    assert s is not None and s.get("unseen") and abs(s["x"] - 4.0) < 1e-6, s
+    s = locate.snap_goal((4.0, 0.0), walls, floor, dog=(0.0, 0.0), walls=walls, explore=False)
+    assert s is None or s["x"] <= 2.0, s  # without explore: stays on seen floor
+    wall = np.zeros((200, 200), bool)
+    wall[:, int((3.0 + 5) / 0.05)] = True  # a seen wall at x = 3 between the dog and the goal
+    walled = locate.Occ(wall, 0.05, -5.0, -5.0)
+    s = locate.snap_goal((4.0, 0.0), walled, floor, dog=(0.0, 0.0), walls=walled, explore=True)
+    assert s is None or not s.get("unseen"), s  # never through a seen wall
 
 
 # agent against a stub hub ------------------------------------------------------------------------------------------

@@ -257,6 +257,10 @@ class AgentHook:
             if role not in ("pilot", "watch"):
                 hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
                                 "text": "pair this phone as pilot first" if s.code_required else "pilots only"})
+            elif role == "watch" and (getattr(hub, "bench", None) or {}).get("watch") == "off":
+                # heelbench run with Watch off: the dog works alone (go2hub/bench.py)
+                hub._push(cid, {"t": "agent_event", "id": m.get("id"), "kind": "failed", "chat": chat, "ts": time.time(),
+                                "text": "benchmark run: Watch dispatch is off"})
             elif role == "watch" and self.armed and self.task_src == cid and self.cid:
                 # Watch's own job is running and a camera saw them again (they moved to another camera): live news
                 # for that task, never a second task

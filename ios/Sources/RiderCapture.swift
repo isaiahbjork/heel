@@ -275,7 +275,8 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
     private var frontSize = (w: 0, h: 0)
     private var coords: [RiderPos: AVCaptureDevice.RotationCoordinator] = [:]
     // Camera-app zoom: Z = UI factor (0.5 = ultrawide ... 15). Lens + sensor zoom from the device, then a digital
-    // crop of the (up to 4K) capture of at most 2x at the crop centre, so a 1080p stream keeps full detail and pans.
+    // crop of the (up to 4K) capture of at most 4x at the crop centre (full detail to 2x, upscaled beyond), so a
+    // zoomed 1080p stream pans over the whole frame.
     private var zoom = 1.0
     private var torch: (on: Bool, level: Float) = (false, 1)
     private var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -443,15 +444,24 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
 
     /// Camera-app zoom. z = UI factor (0.5 ultrawide .. 15); x, y = centre of the view in the frame as captured
     /// (0..1, upright; nil = keep). Lens: the largest whose start <= z (the virtual device switches by itself);
-    /// then a digital crop of up to 2x at (x, y) (full detail from the 4K capture into the 1080p stream, pannable);
-    /// the rest is sensor zoom. Focus + exposure follow the centre. -> (z applied, crop).
+    /// then a digital crop of up to 4x at (x, y) (from the 4K capture: full detail to 2x, pannable over the whole
+    /// frame); the rest is sensor zoom. Focus + exposure follow the centre. -> (z applied, crop).
     func setZoom(_ z: Double, x: Double?, y: Double?) -> (Double, CGRect) {
         queue.sync {
             lock.lock(); let bs = bases, isVirtual = virtual, kk = k, old = crop, curLens = lens; lock.unlock()
             let zmin = bs.first?.1 ?? 1
             let zz = max(zmin, min(z, 15))
-            let (bl, b) = bs.last { $0.1 <= zz + 1e-6 } ?? bs.first ?? (.wide, 1)
-            let d = max(1, min(2, zz / b))
+            var (bl, b) = bs.last { $0.1 <= zz + 1e-6 } ?? bs.first ?? (.wide, 1)
+            // a longer lens only sees the middle 1/b of the wide frame: when the point to zoom on lies outside it
+            // (a lock at the top of a gate), stay on the wide lens and crop so the zoom can reach it
+            if b > 1, let w = bs.first(where: { $0.1 == 1 }) {
+                let px = x ?? old.midX, py = y ?? old.midY, half = 0.5 / b - 0.5 / zz
+                if abs(px - 0.5) > half || abs(py - 0.5) > half { (bl, b) = w }
+            }
+            // digital crop first, up to 4x, so a zoomed view still pans over the WHOLE frame (sensor zoom always
+            // zooms the centre: past 2x a lock at the top of a gate was out of reach, heelbench 12-14); sensor zoom
+            // only beyond 4x
+            let d = max(1, min(4, zz / b))
             let sensorUI = zz / d
             if !isVirtual, bl != curLens { _ = configure(bl) }
             guard let dev = backIn?.device, (try? dev.lockForConfiguration()) != nil else { return (zoomFactor, old) }

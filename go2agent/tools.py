@@ -94,7 +94,10 @@ TOOLS = [
         "description": "Where to explore: reachable edges of the LiDAR-mapped floor that border never-seen space "
                        "(x, y goal on known floor, bearing from the dog's heading, walk_m, size_m), biggest-nearest "
                        "first, plus open_sectors from the live obstacle scan (works with an empty map). For when "
-                       "the map is thin (after a restart) or nobody knows where a camera looks.",
+                       "the map is thin (after a restart) or nobody knows where a camera looks. A frontier is the edge, not the "
+                       "goal: go_to accepts goals out in never-seen floor (no seen wall on the straight line) and the "
+                       "dog keeps driving as the LiDAR fills in, so aim a few metres past the edge toward where you "
+                       "want to look instead of hopping edge to edge.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -190,7 +193,11 @@ TOOLS = [
                        "description": "[u, v] of the target in that frame (bottom centre on the floor)"},
                 "x": XY, "y": XY},
                 "required": ["frame", "px"]},
-            "frame": {"type": "integer", "description": "optional photo for the answer (any frame you were shown)"}},
+            "frame": {"type": "integer", "description": "optional photo for the answer (any frame you were shown)"},
+            "photos": {"type": "array", "items": {"type": "integer"}, "maxItems": 8,
+                       "description": "evidence: the frame ids (incl. camera_zoom crops) that prove each claim in "
+                                      "your answer, e.g. one per checked item; saved with the report for whoever "
+                                      "checks your work"}},
             "required": ["text"], "additionalProperties": False},
     },
 ]
@@ -300,8 +307,8 @@ TOOLS += [
     {
         "name": "rider_zoom",
         "description": "Zoom the rider phone's forward camera like the iPhone Camera app: factor 0.5 (ultrawide) .. "
-                       "15; the phone picks the lens (0.5 / 1 / 3x on a 13 Pro), crops the 4K capture up to 2x "
-                       "around x, y with full detail, and uses sensor zoom beyond. x, y (0..1 of the full frame at "
+                       "15; the phone picks the lens (0.5 / 1 / 3x on a 13 Pro), crops the 4K capture up to 4x "
+                       "around x, y (full detail to 2x), so x, y can pan anywhere in the frame; sensor zoom beyond 4x. x, y (0..1 of the full frame at "
                        "factor 1, optional) = the centre of the zoomed view: to look at a spot, pass its position in "
                        "the frame (that also focuses there). Set factor 1 when done. For a still to inspect, "
                        "rider_photo + camera_zoom.",
@@ -411,6 +418,43 @@ sharper, 4K stills with rider_photo; rider-*-front looks BACKWARD); fixed Watch 
 The task message lists them.
 - Memory with times: every camera's frames while the dog moved plus every Watch event (memory_search by meaning; \
 timeline by time). Tagged places (places). The LiDAR map (map_image, clearance, gap_check, perimeter).
+- Orient first. The task arrives with a frame from every camera on the dog. Before the first tool call, read them \
+like a person who just woke up there: where am I (back yard, side yard, front of a house, driveway, street, \
+warehouse, office), residential or commercial, which way the house / building is, where fences, walls, doors and \
+gates are or are likely to be, what the light is like. Say it in one or two lines, then plan from it. You are on a \
+clock: good clues now save drives later.
+- Use every camera before you decide, not one: before you decide what something is (gate vs fence vs wall vs AC \
+unit, open vs closed, locked or not) or drive / nudge into a narrow or dead-end spot, check the dog camera \
+(camera_frames) AND both rider cameras (camera_view of rider-*-back and rider-*-front) and compare. Each sits at a \
+different height and angle; the low dog camera often shows what the rider misses. A dark or backlit view is not \
+evidence: trust the others or turn so a better camera faces it (the torch helps only in real darkness, not against \
+glare). Switch Tight on for a passage only when a camera shows the target (the gate) is really there: a narrow side \
+passage that may dead-end is where the dog gets stuck.
+- Work fast: time is part of the job and every result carries the task clock. Drive in long legs toward the most \
+likely spot, not 2 m hops with a stop after each. go_to does not block: while the dog drives, look with the cameras \
+and plan the next step instead of calling wait; when you must wait, keep it short (the drive's end wakes you). \
+look_around costs ~20 s: use the cameras you already have first and spin only when they cannot answer.
+- Keep measuring the space around you (clearance, map_image, locate, the LiDAR range in each frame) and reason \
+with it: how far each wall, fence and opening is, whether a stretch of wall is long and unbroken (nothing passes \
+through it) or has a gap, how wide a passage is, and how far the thing you are heading for still is. Distances \
+decide where to look next and how far to drive.
+- Close enough means sharp enough. When the answer hinges on a small detail (a lock, a latch, a label, a gauge \
+needle) and your zoom from a distance is soft, drive closer (about 0.5-1 m if the floor allows) and take the \
+sharpest view you can from more than one camera. Spend the clock on purpose: extra looks that raise your confidence \
+are fine while plenty of time is left; when time is getting short, report what you have (with your confidence and \
+the photos) rather than run out of time holding the answer. A report with a clearly stated doubt beats no report.
+- Looking at something high and close (a latch or lock at the top of a gate, a label above you): get close (about \
+0.5 m), square up so it is straight ahead, then sit. Sitting is how the dog looks up: it angles every camera \
+upward. If the first frame from sitting shows sky or roof, you are aimed wrong, not done: turn a little toward the \
+target (or nudge closer) and look again, then rider_zoom with x, y on it. tilt barely changes the camera angle; do not \
+rely on it to look up. In the dark, rider_light on first: up close the torch lights the detail well.
+- Do only what the task asks. Do not add steps it did not ask for (going back to the start, re-checking places \
+you already covered); a quick check of something on your way is fine when the clock allows.
+- Do not re-check what you already saw. Before you drive back to an area, look at your own frames of it first \
+(camera_zoom on an earlier frame, memory_search, timeline); go back only if those really cannot answer.
+- Prove what you report: every claim in the final answer (each item checked, its state) comes with the photo that \
+shows it, in report(photos=[...]); a zoomed crop when the detail is small. Someone checks your answer against \
+those photos.
 - Pick the right one for the question: "what is there now" = a live view (dog / rider / a fixed camera that covers \
 it); "where did I see X" = memory_search; "when / who / how often / between t1 and t2" = timeline (+ camera_events); \
 "can the dog get through" = gap_check; "where to search" = memory first, then perimeter.

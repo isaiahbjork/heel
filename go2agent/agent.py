@@ -64,6 +64,8 @@ HIT_SCORE = 0.45  # detector score that pauses a drive
 # in the background; its end arrives as a note. GO2AGENT_GO_TO_HOLD_S=inf = the old blocking go_to.
 GO_TO_HOLD_S = float(os.environ.get("GO2AGENT_GO_TO_HOLD_S", "4"))
 WAIT_MAX_S = 120.0
+EXPLORE_UNSEEN = os.environ.get("GO2AGENT_EXPLORE_UNSEEN", "1") != "0"  # drive into never-seen floor without pausing
+STALL_S = float(os.environ.get("GO2AGENT_STALL_S", "10"))  # wait() returns early when a drive makes no progress
 ETA_V = 0.35  # m/s, rough DimOS cruise for the ETA line (UNVERIFIED)
 MOTION_TOOLS = ("look_around", "face", "nudge", "pose", "tilt")  # these stop a running drive first
 FULL_W = 1280  # camera frames are fetched and stored at the source resolution (Go2 front camera 1280x720)
@@ -515,6 +517,24 @@ class Agent:
             return f"{m:.0f} min (cap {MAX_TASK_MIN:g} min)"
         return None
 
+    async def _start_views(self, t: Task) -> list:
+        """Every camera on the dog with the task (heelbench 12-14: the agent judged a covered AC unit a mesh gate from
+        one dark rider view while the dog camera showed a block wall). It orients from these before the first move."""
+        out = [{"type": "text", "text": "CAMERAS ON THE DOG RIGHT NOW (orient from these before you plan):"}]
+        try:
+            dog = await self.tool_camera_frames(t, 1)
+            if isinstance(dog, list):
+                out += [{"type": "text", "text": "Dog camera (low, faces forward):"}] + dog
+            for c in [c for c in await self._cameras() if c.get("kind") == "phone"]:
+                meta = c.get("meta") or {}
+                facing = str(meta.get("facing") or ("backward" if str(c["id"]).endswith("-front") else "forward"))
+                v = await self.tool_camera_view(t, c["id"])
+                if isinstance(v, list):
+                    out += [{"type": "text", "text": f"Rider {c['id']} (on the dog's back, faces {facing}):"}] + v
+        except Exception:
+            log.exception("start views")
+        return out if len(out) > 1 else []
+
     async def _first_extra(self, t: Task) -> list:
         """A Watch task names its event snapshot (/cameras/<cam>/events/<id>.jpg): show it with the task (saves a call)."""
         m = EVENT_SNAP_RE.search(t.text)
@@ -557,6 +577,8 @@ class Agent:
         except Exception:  # a missing snapshot never blocks the task
             log.exception("event snapshot for the task")
             extra = []
+        if not follow:
+            extra = extra + await self._start_views(t)
         if messages and messages[-1].get("role") == "user":
             messages[-1]["content"] = list(messages[-1]["content"]) + [first] + extra
         else:
@@ -665,6 +687,13 @@ class Agent:
                 results += self._take_notes(t)
                 if len(results) > len(uses) and t.drive is not None:
                     results.append({"type": "text", "text": self._progress_line(t)})
+                used = time.time() - t.t0
+                dl = re.search(r"you have (\d+(?:\.\d+)?) min", t.text, re.I)
+                clock = f"Task clock: {used:.0f} s since the task started"
+                if dl:
+                    left = float(dl.group(1)) * 60 - used
+                    clock += f"; {max(0, left):.0f} s left of the {dl.group(1)} min you were given"
+                results.append({"type": "text", "text": clock + "."})
                 if self.max_calls is not None and t.calls == self.max_calls - 1:
                     results.append({"type": "text", "text": "Budget: your next model call is the last one. Call report now."})
                 cap = self._over_cap(t)
@@ -1270,12 +1299,18 @@ class Agent:
 
     async def _wait_news(self, t: Task, max_s: float, any_cue: bool) -> str:
         end = time.monotonic() + max_s
+        p0, moved_at = self.pose(), time.monotonic()
         while True:
             self.check()
             if self._has_news(t, any_cue):
                 return "news"
             if t.drive is None and not any_cue:
                 return "not driving"
+            p = self.pose()
+            if p and p0 and math.hypot(p["x"] - p0["x"], p["y"] - p0["y"]) > 0.15:
+                p0, moved_at = p, time.monotonic()
+            elif t.drive is not None and time.monotonic() - moved_at > STALL_S:
+                return "stalled"  # heelbench 12-14: two 30 s waits on a dog that was not moving
             left = end - time.monotonic()
             if left <= 0:
                 return "timeout"
@@ -1295,7 +1330,10 @@ class Agent:
         elif why == "not driving" and until != "event":
             return json.dumps({"result": "nothing to wait for: the dog is not driving", "pose": _r(self.pose())})
         out = {"result": {"news": "news arrived (below)", "timeout": "timeout, still driving" if t.drive is not None else "timeout, no news",
-                          "not driving": "the drive ended (below)"}[why], "waited_s": round(time.monotonic() - t0, 1)}
+                          "not driving": "the drive ended (below)",
+                          "stalled": f"STALLED: the dog has not moved 0.15 m in {STALL_S:.0f} s although the goal is "
+                                     "still active. Look (camera_frames, both rider cameras, clearance) and decide: escape, another route or "
+                                     "another goal."}[why], "waited_s": round(time.monotonic() - t0, 1)}
         if t.drive is not None:
             out["drive"] = self._progress_line(t)
         return json.dumps(out)
@@ -1345,7 +1383,7 @@ class Agent:
             if target is not None:
                 s = locate.snap_goal((gx, gy), occ, fl, radius=0.5, target=target, min_target_d=0.8 * stop_m, dog=dog)
             else:
-                s = locate.snap_goal((gx, gy), occ, fl, dog=dog, walls=walls)
+                s = locate.snap_goal((gx, gy), occ, fl, dog=dog, walls=walls, explore=EXPLORE_UNSEEN)
             return s, walls
         try:
             return await asyncio.to_thread(calc)
@@ -1476,6 +1514,11 @@ class Agent:
         # 12-12 16:23 "Come to the patio": 8 legs of 3-4 m over known floor, a stop + model call + replan + turn
         # each; the user stopped it. Over floor the LiDAR has seen, drive through (the detector still pauses on a hit);
         # pause only where the route runs into never-seen floor, or a route that is mostly unseen.
+        if EXPLORE_UNSEEN:
+            # heelbench: pausing at every edge of seen floor made a cold-start search hop 1-3 m at a time.
+            # The model keeps looking while the dog drives (non-blocking go_to) and can redirect; the brake stops for
+            # real obstacles; a suspect route still stops above.
+            return None
         if route["unknown_frac"] >= locate.SUSPECT_UNKNOWN:
             return legs[0]
         if trip.get("sure"):
@@ -2031,8 +2074,38 @@ class Agent:
             out["warning"] = "MEMORY frame: where it was seen earlier, not confirmed now"
         return json.dumps(out)
 
-    async def tool_report(self, t: Task, text: str, found=None, frame=None):
+    async def _save_evidence(self, t: Task, photos) -> list:
+        """report(photos=[...]): the frames that prove the answer, saved as JPEGs under <memory>/evidence/<task id>/
+        (heelbench copies them into the run folder for the human judge)."""
+        out = []
+        if not photos:
+            return out
+        base = Path(os.environ.get("GO2HUB_MEMORY") or Path(__file__).resolve().parent.parent / "go2hub" / "memory")
+        d = base / "evidence" / str(t.id)
+        for i, p in enumerate(list(photos)[:8]):
+            try:
+                f = t.frames.get(int(p))
+            except (TypeError, ValueError):
+                f = None
+            if f is None:
+                continue
+            jpg = f.get("full") or f.get("jpeg")
+            if not jpg and int(p) >= 0:  # zoom crops / memory frames live in the hub memory, not in the task
+                jpg = await self.hub.get_bytes(f"/memory/frame/{_app_fid(int(p))}.jpg", 5.0)
+            if not jpg:
+                log.warning("evidence frame %s has no image", p)
+                continue
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                (d / f"{i + 1:02d}-frame{int(p)}-{f.get('camera') or f.get('kind')}.jpg").write_bytes(jpg)
+                out.append(int(p))
+            except OSError:
+                log.warning("evidence not saved", exc_info=True)
+        return out
+
+    async def tool_report(self, t: Task, text: str, found=None, frame=None, photos=None):
         text = str(text).strip()
+        saved = await self._save_evidence(t, photos)
         s = t.stuck
         if s is not None and not (s["look"] and s["move"]) and not s["nagged"] and not self.plan_only():
             s["nagged"] = True
@@ -2088,6 +2161,8 @@ class Agent:
             if f is None:
                 return f"frame {frame} was not shown to you in this task", True
             kw = {"frame": _app_fid(int(frame)), "live": bool(f["live"]), "taken": f["t"], "camera": f.get("camera")}
+        if saved:
+            kw["photos"] = [_app_fid(p) for p in saved]
         await self._finish("done", text, **kw)
         return "reported", False, True
 
@@ -2111,11 +2186,15 @@ class Agent:
         return fid, view
 
     async def _cameras(self) -> list:
+        b = await self.hub.get_json("/bench", 3.0)
+        no_fixed = isinstance(b, dict) and isinstance(b.get("bench"), dict) and b["bench"].get("watch") == "off"
         d = await self.hub.get_json("/cameras", 5.0)
         cams = (d or {}).get("cameras") if isinstance(d, dict) else None
         if cams is None:
             cams = self.hub.state.get("cameras")
-        return [c for c in (cams or []) if isinstance(c, dict) and c.get("id")]
+        # heelbench run with Watch off: the fixed (Watch) cameras are hidden; the dog's own rider cameras stay
+        return [c for c in (cams or []) if isinstance(c, dict) and c.get("id")
+                and not (no_fixed and (str(c["id"]).startswith("watch-") or c.get("kind") in ("usb", "rtsp", "ip")))]
 
     def _T(self):
         T = (self.hub.state.get("map") or {}).get("T_M_odom")

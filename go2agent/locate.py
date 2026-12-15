@@ -215,7 +215,7 @@ def _crosses(occ: Occ, x0, y0, x1, y1) -> bool:
 
 
 def snap_goal(goal, occ: Occ | None, floor, radius: float = 1.0, step: float = 0.1, target=None,
-              min_target_d: float = 0.0, dog=None, walls: Occ | None = None) -> dict | None:
+              min_target_d: float = 0.0, dog=None, walls: Occ | None = None, explore: bool = False) -> dict | None:
     """Move a goal to the most open point within `radius` (clearance = distance to the nearest occupied cell of the
     merged map + brake grid), on known floor. Score = min(clear, CLEAR_CAP) - 0.15 * moved, so it goes to >= 1 m
     clearance when there is room and stays near the asked point otherwise. `target` + `min_target_d` (approach
@@ -242,6 +242,14 @@ def snap_goal(goal, occ: Occ | None, floor, radius: float = 1.0, step: float = 0
         d = np.hypot(c[:, None, 0] - pts[None, :, 0], c[:, None, 1] - pts[None, :, 1])
         return d.min(axis=1)
     asked = float(clear_of(np.array([[gx, gy]]))[0])
+    if (explore and floor is not None and target is None and dog is not None and walls is not None
+            and (int(math.floor(gx / 0.1)), int(math.floor(gy / 0.1))) not in floor and asked >= MIN_CLEAR
+            and not _crosses(walls, dog[0], dog[1], gx, gy)):
+        # exploring (heelbench 12-14: 14 drives in 3 min, each frontier pulled back onto seen floor, 0.4-1 m short):
+        # a goal out in never-seen floor with no known wall on the straight line stays where it was asked; DimOS
+        # replans as the LiDAR fills in and the brake still stops for anything real
+        return {"x": round(gx, 2), "y": round(gy, 2), "clear_m": round(asked, 2), "asked_clear_m": round(asked, 2),
+                "moved_m": 0.0, "ok_1m": asked >= 1.0, "unseen": True}
     keep = np.ones(len(cand), bool)
     if floor is not None:
         keep &= np.array([(int(math.floor(x / 0.1)), int(math.floor(y / 0.1))) in floor for x, y in cand])
