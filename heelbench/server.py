@@ -189,6 +189,14 @@ class Bench:
             evd = ROOT / "go2hub" / "memory" / "evidence" / f"bench-{r['run']}"
             if evd.exists():
                 await asyncio.to_thread(shutil.copytree, evd, d / "evidence", dirs_exist_ok=True)
+            try:  # the LiDAR map as it stood at the end (the next run's reset wipes it): for replay and review
+                async with aiohttp.ClientSession() as cs:
+                    async with cs.get(f"http://127.0.0.1:{HUB_PORT}/map/cloud?max=200000",
+                                      timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                        if resp.status == 200:
+                            (d / "map_cloud.json").write_bytes(await resp.read())
+            except Exception:
+                logging.getLogger("heelbench").warning("map cloud not saved", exc_info=True)
             for p in (LIVE_LOG, AGENT_LOG):
                 if p.exists():
                     with open(p, "rb") as f:

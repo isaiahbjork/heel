@@ -174,7 +174,7 @@ def cost(u: dict | None, model: str | None = None) -> float | None:
     sys.path.insert(0, str(ROOT))
     try:
         from go2agent.agent import _cost
-        return round(_cost(u, model), 4)
+        return round(_cost(u, model) + float(u.get("judge_usd") or 0.0), 4)  # + the photo judge's calls
     except Exception:
         return None
 

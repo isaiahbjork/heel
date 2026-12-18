@@ -30,10 +30,12 @@ the hub WS as role "agent" (paired with the code, at most one). The hub:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import os
 import time
+import zlib
 from pathlib import Path
 
 log = logging.getLogger("go2hub.agent")
@@ -41,11 +43,12 @@ log = logging.getLogger("go2hub.agent")
 AGENT_TURN_WZ = float(os.environ.get("GO2HUB_AGENT_TURN_WZ", "0.6"))  # rad/s; above the turn deadband (GO2DIMOS_MIN_WZ 0.5)
 AGENT_TURN_MAX = math.radians(120)  # one turn step at most
 AGENT_TURN_TOL = math.radians(5)
+TILT_SETTLE_S = 1.5  # BalanceStand -> first Euler (measured recipe, 12-18)
 TILT_RESEND_S = 0.5  # Euler holds ~1 s on the Go2 (measured 12-18), so it is resent while tilted
 AGENT_ACTIONS = ("stand", "rise_sit", "lie_down", "sit_down", "euler")  # the agent's pose / tilt tools, nothing else
 DRAIN_S = 90.0  # POST /agent/drain: refuse new agent tasks this long (a restart is coming)
 AGENT_TILT_MAX = math.radians(20)
-NUDGE_MAX_M = 0.4  # agent_nudge: small moves without a DimOS goal (e.g. "back up 0.3 m, then turn")
+NUDGE_MAX_M = 1.0  # agent_nudge: moves without a DimOS goal. 0.4 until 12-18: a person slides 0.2-1 m to a wall in one go; the brake stops it
 NUDGE_MAX_YAW = math.radians(90)
 NUDGE_V = 0.2  # m/s forward/back
 NUDGE_VY = float(os.environ.get("GO2HUB_NUDGE_VY", "0.3"))  # m/s sideways: the Go2 strafe has a deadband / slow start
@@ -257,6 +260,8 @@ class AgentHook:
                 self._agent_tight(cid, m)
             elif t == "clearance":
                 hub._push(cid, {"t": "clearance_result", "req": m.get("req"), **self.clearance()})
+            elif t == "local_grid":
+                hub._push(cid, {"t": "local_grid_result", "req": m.get("req"), **self.local_grid()})
             return True  # everything else from the agent is dropped
         role = s.role_of(cid)
         if role == "watch" and t not in WATCH_ALLOWED:
@@ -387,6 +392,22 @@ class AgentHook:
         task = asyncio.get_running_loop().create_task(go())
         hub._bg_tasks.add(task)
         task.add_done_callback(hub._bg_tasks.discard)
+
+    def local_grid(self) -> dict:
+        """The brake's obstacle memory around the dog for the agent's wall-object finder (go2agent/wallobj.py): the
+        8 m window, 5 cm cells, 0 unknown / 1 free / 2 occupied, rows = x. Drift-free: built from the last 60 s
+        of LiDAR frames only, unlike the session map."""
+        hub = self.hub
+        br = getattr(hub, "brake", None)
+        g = getattr(br, "grid", None)
+        if g is None or g.ox is None:
+            return {"ok": False, "reason": "no obstacle memory yet (no LiDAR frames)"}
+        hub._brake_update()
+        pose, fresh = hub.current_pose()
+        st = g.state(time.monotonic())
+        return {"ok": True, "res": g.res, "n": g.n, "ox": g.ox, "oy": g.oy, "fresh": bool(fresh),
+                "pose": {"x": pose["x"], "y": pose["y"], "yaw": pose["yaw"]},
+                "b64": base64.b64encode(zlib.compress(st.tobytes(), 1)).decode()}
 
     def clearance(self) -> dict:
         """Read-only distances from the brake's obstacle memory (go2hub/clearance.py) for the agent's clearance tool."""
@@ -572,9 +593,18 @@ class AgentHook:
             return res(False, why or "no control")
         tilt = name == "euler" and abs(params["pitch"]) >= 1e-3
         if tilt and self.posed != "euler":
-            # 12-18 on the dog: after walking an Euler is answered OK and ignored (pitch 2.2 -> 2.2 deg). After
-            # BalanceStand one Euler holds ~1 s, then the dog levels itself; resent every 0.5 s it holds (14.5 deg).
+            # 12-18 on the dog: after walking an Euler is answered OK and ignored (pitch 2.2 -> 2.2 deg). The recipe
+            # that held 14.5 deg: BalanceStand, 1.5 s, then the Euler resent every 0.5 s. BalanceStand and the Euler
+            # in the same instant (first version, 09:15 run) did not pitch at all in 20 s of resends: the dog
+            # needs the pause. So: BalanceStand now, the Euler stream starts TILT_SETTLE_S later.
             hub.actions.handle(cid, {"name": "balance", "params": None, "id": f"{rid}-balance"}, agent=True)
+            last = hub.actions.last.get("balance")
+            if last is None or last.status not in ("sent", "running", "done"):
+                s.release_agent("pose euler refused")
+                return res(False, getattr(last, "reason", None) or "balance stand refused")
+            self.posed = "euler"
+            self._tilt_hold(cid, dict(params), first_s=TILT_SETTLE_S)
+            return res(True)
         hub.actions.handle(cid, {"name": name, "params": params, "id": rid}, agent=True)
         last = hub.actions.last.get(name)
         ok = last is not None and last.status in ("sent", "running", "done")
@@ -603,16 +633,19 @@ class AgentHook:
                 self._tilt_hold(cid, dict(params))
         res(True)
 
-    def _tilt_hold(self, cid, params: dict) -> None:
-        """Resend the agent's Euler every TILT_RESEND_S while it stays tilted and holds control (see above)."""
+    def _tilt_hold(self, cid, params: dict, first_s: float | None = None) -> None:
+        """Resend the agent's Euler every TILT_RESEND_S while it stays tilted and holds control (see above).
+        first_s: wait this long before the first one (after BalanceStand)."""
         old = getattr(self, "_tilt_task", None)
         if old is not None and not old.done():
             old.cancel()
         hub, s = self.hub, self.hub.safety
 
         async def hold():
+            wait = TILT_RESEND_S if first_s is None else first_s
             while True:
-                await asyncio.sleep(TILT_RESEND_S)
+                await asyncio.sleep(wait)
+                wait = TILT_RESEND_S
                 if self.posed != "euler" or s.controller != cid or s.estop or s.stopped or s.fallen:
                     return
                 hub.actions.handle(cid, {"name": "euler", "params": params, "id": "tilt-hold"}, agent=True)

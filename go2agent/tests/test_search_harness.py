@@ -121,7 +121,7 @@ def test_searched_needs_close_photos_from_two_sides():
             shot(1.0, 0.0, 0)
             shot(1.1, 0.3, -15, tilt=15.0)
             c, err = a._res(await a.tool_map_note(t, "blue bin", "searched", x=2.0, y=0.0))
-            assert err and "one side (from the west" in c and "two ENDS" in c, c
+            assert err and "one side (from the west" in c and "two sides" in c, c
             assert "Spots for the missing view" in c and "[from the east]" in c, c
             # the far end: accepted
             shot(2.9, 0.1, 180)
@@ -152,77 +152,68 @@ def test_profiles():
     system, tools = PROFILES["search"]
     names = [t["name"] for t in tools]
     assert set(names) == set(SEARCH_TOOL_NAMES) and len(names) == 24
-    assert "PHASE 1 - SURVEY" in system and "WATCH DISPATCH" not in system and "memory_search" not in system
+    assert "WALK THE WALLS" in system and "WATCH DISPATCH" not in system and "memory_search" not in system
     full, all_tools = PROFILES[""]
-    assert "PHASE 1 - SURVEY" in full and "6. WATCH DISPATCH" in full and len(all_tools) == len(TOOL_NAMES) == 39
+    assert "WALK THE WALLS" in full and "6. WATCH DISPATCH" in full and len(all_tools) == len(TOOL_NAMES) == 39
 
 
-def test_thing_at_a_wall_needs_line_shots_from_each_open_end():
-    """12-18: a bin at a wall was passed on two front photos 100 deg apart; the gap behind it was never seen."""
-    import math
-    import numpy as np
-    from go2agent import locate
-    from go2agent.agent import Agent
-    res = 0.05
-    occ = np.zeros((120, 200), bool)  # 10 m x 6 m, origin (0, 0)
-    occ[100, :] = True  # wall along y = 5.0 (row 100), running east-west
-    o = locate.Occ(occ, res, 0.0, 0.0)
-    bx, by = 5.0, 4.5  # a bin 0.5 m off the wall
-    occ[86:95, 96:105] = True  # the bin itself
-    walls = locate.walls_near(o, bx, by)
-    assert len(walls) == 1 and abs(walls[0]["ny"]) > 0.95 and abs(walls[0]["off"] - 0.5) < 0.1
+def _wall_agent(pose):
+    """An Agent shell with a ledger holding the synthetic side yard of test_wallobj (bin at the house wall)."""
+    import time
 
-    class T:
-        shots = []
-    t = T()
+    from go2agent import wallobj
+    from go2agent.agent import Agent, Task
+    from go2agent.tests.test_wallobj import yard
     a = Agent.__new__(Agent)
-    front = [{"x": bx + 0.9 * math.cos(r), "y": by - 0.9 * abs(math.sin(r)), "yaw": math.atan2(0.9 * abs(math.sin(r)), -0.9 * math.cos(r)),
-              "fid": 1, "tilt": 0, "lens": "ultrawide"} for r in (math.radians(-20), math.radians(200))]
-    t.shots = front
-    why = a._line_check(t, "bin", bx, by, o)
-    assert why not in (None, "free") and "DOWN THE WALL LINE" in why and "2 of 2" in why
-    # lens 0.3 m off the wall, 0.8 m out along it, facing back along the wall: one from each end
-    t.shots = front + [{"x": bx + 0.8, "y": 4.7, "yaw": math.pi, "fid": 2, "tilt": 0, "lens": "ultrawide"}]
-    why = a._line_check(t, "bin", bx, by, o)
-    assert why and "1 of 2" in why
-    t.shots.append({"x": bx - 0.8, "y": 4.7, "yaw": 0.0, "fid": 3, "tilt": 0, "lens": "ultrawide"})
-    assert a._line_check(t, "bin", bx, by, o) is None
-    # a thing in the open is left to the two-sides rule
-    assert a._line_check(t, "pot", 5.0, 2.0, o) == "free"
-
-
-def test_leaving_a_wall_object_is_refused_even_in_short_hops():
-    import asyncio
-    import math
-    import numpy as np
-    from go2agent import locate
-    from go2agent.agent import Agent
-
-    occ = np.zeros((120, 200), bool)
-    occ[100, :] = True
-    occ[86:95, 96:105] = True
-    o = locate.Occ(occ, 0.05, 0.0, 0.0)
-    a = Agent.__new__(Agent)
-    pose = {"x": 5.0, "y": 3.0, "yaw": 0.0}
     a.pose = lambda: pose
     a.plan_only = lambda: False
 
-    async def occf():
-        return o
-    a._wall_occ = occf
+    async def no_scan(t, why, keep=False):
+        return None
+    a._wall_scan = no_scan
+    t = Task(id=1, text="find", profile="search")
+    t.t0 = time.time()
+    t.walls.merge(wallobj.find(yard(), 3.5, 4.5, 4.0), time.time())
+    return a, t
 
-    class T:
-        profile, limit_min, t0, shots = "search", None, 0.0, []
-        notebook = [{"name": "bin", "kind": "object", "status": "seen", "x": 5.0, "y": 4.5}]
-    t = T()
+
+def test_leaving_a_started_wall_thing_is_refused_even_in_short_hops():
+    """12-18: the agent photographed the bins from the front, drove off and called them checked."""
+    import asyncio
+    import math
+    import time
+    pose = {"x": 3.6, "y": 4.5, "yaw": math.pi}
+    a, t = _wall_agent(pose)
     run = asyncio.run
-    assert run(a._leave_check(t, 5.0, 3.5)) is None          # moves near it: fine
-    assert run(a._leave_check(t, 3.0, 2.0)) is None          # back up for room: fine
-    assert "not moving away" in run(a._leave_check(t, 12.0, 3.0))  # far away: refused
-    pose.update(x=8.5, y=4.0)                               # crept out with nudges / hops to 3.5 m
-    assert "not moving away" in run(a._leave_check(t, 9.5, 4.0))  # another hop further out: refused
-    pose.update(x=9.6, y=4.0)                               # out past LEAVE_R anyway
-    assert "not moving away" in run(a._leave_check(t, 10.0, 3.0))
-    assert run(a._leave_check(t, 6.0, 4.0)) is None         # back toward it: fine
-    t.notebook[0]["status"] = "blocked"
-    assert run(a._leave_check(t, 20.0, 3.0)) is None        # released once done / blocked
+    go = lambda x, y, *more: run(a._leave_check(t, [{"x": x, "y": y}, *more]))  # noqa: E731
+    assert go(3.5, 0.6) is None                      # nothing started yet: passing by is free
+    r = t.walls.on_photo(3.6, 4.5, math.pi, 1, "ultrawide", time.time())  # a front photo of the bin starts it
+    b = r["near"]
+    assert go(2.3, 3.3) is None and go(2.3, 5.8) is None   # its two line-up spots
+    assert go(4.2, 3.0) is None                      # backing off for room
+    why = go(3.5, 0.6, )                             # ~4 m away: refused, with the spots
+    assert why and "not moving away" in why and "go_to(2.28" in why
+    assert "not moving away" in go(3.0, 4.0, {"x": 3.5, "y": 0.5})   # a route waypoint far away: refused too
+    pose.update(x=3.5, y=1.2)                        # crept out 3.4 m with nudges
+    assert "not moving away" in go(3.5, 0.3)         # another hop further out
+    assert go(3.0, 3.0) is None                      # back toward it
+    # both line shots: free again
+    t.walls.on_photo(2.3, 3.4, math.pi / 2, 2, "ultrawide", time.time())
+    r = t.walls.on_photo(2.3, 5.7, -math.pi / 2, 3, "ultrawide", time.time())
+    assert r["completed"] == [b]
+    b["status"] = "done"
+    assert go(3.5, 0.4) is None
+
+
+def test_hold_is_never_a_deadlock():
+    import asyncio
+    import math
+    import time
+    from go2agent import agent as ag
+    pose = {"x": 3.6, "y": 4.5, "yaw": math.pi}
+    a, t = _wall_agent(pose)
+    b = t.walls.on_photo(3.6, 4.5, math.pi, 1, "ultrawide", time.time())["near"]
+    b["engaged"] = time.time() - ag.HOLD_MAX_S - 1   # it has been at it long enough
+    res = [asyncio.run(a._leave_check(t, [{"x": 3.5, "y": 0.4}])) for _ in range(ag.HOLD_MAX_REFUSALS)]
+    assert res[0] and res[-1] is None and b["status"] == "unfinished"
+

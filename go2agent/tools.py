@@ -86,10 +86,13 @@ TOOLS = [
                        "area = a stretch of open ground or wall. status: seen (noticed, not searched yet), candidate "
                        "(could be an item: needs a close look), searched, not_it, found, blocked (cannot get to it or "
                        "round it: say why in note). x, y = its position (from locate; left out = where the dog stands). "
-                       "'searched' is checked against the photos you took (rider_photo / camera_frames): an object "
-                       "needs close photos (lens within 1.3 m) from two sides at least 100 deg apart, an area a photo "
-                       "that looked at it from within 2.5 m. Otherwise the call is refused with the missing side, and "
-                       "the entry stays seen. note = what you saw / what is left to do; frame = the photo that shows it.",
+                       "'searched' and 'blocked' are checked against the photos you took (rider_photo / camera_frames). A "
+                       "thing the harness lists as standing at a wall: a photo judge looks at your photos of it and "
+                       "your note, and accepts only when the strip between it and the wall is seen (or the photos "
+                       "back your reason why an end cannot be done, or show nothing stands there). A thing in the "
+                       "open: close photos (lens within 1.3 m) from two sides at least 100 deg apart. An area: a "
+                       "photo that looked at it from within 2.5 m. A refusal names the missing view; the entry stays "
+                       "seen. note = what you saw / your reason; frame = the photo that shows it.",
         "input_schema": {"type": "object", "properties": {
             "name": {"type": "string"}, "kind": {"type": "string", "enum": ["object", "area"]},
             "status": {"type": "string", "enum": ["seen", "searched", "candidate", "not_it", "found", "blocked"]},
@@ -98,9 +101,11 @@ TOOLS = [
     },
     {
         "name": "map_notes",
-        "description": "Read your notebook: every entry nearest first with its status and the sides you have close "
-                       "photos from, next_close_looks (objects not searched yet, nearest first), elapsed / limit "
-                       "minutes. Check it before choosing where to go next.",
+        "description": "The two lists. things_at_walls: the harness's own list of things standing at walls, found "
+                       "in the LiDAR as the dog moves, nearest first, each with the line-ups still missing (go_to = "
+                       "where the lens goes, against the wall; face_yaw_deg = the heading that looks along the wall "
+                       "at it). And your notebook: every entry with its status and the sides you have close photos "
+                       "from, next_close_looks, elapsed / limit minutes. Check it before choosing where to go next.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -166,8 +171,9 @@ TOOLS = [
     },
     {
         "name": "tilt",
-        "description": "Pitch the body while standing, -20..20 deg (positive = nose down, UNVERIFIED sign: check the "
-                       "first photo after tilting). Nose down 12-20 points the dog and rider cameras at the ground "
+        "description": "Pitch the body while standing, -20..20 deg (positive = nose down). Takes about 3 s the first "
+                       "time (the dog goes to balance stand first); the result gives the pitch the IMU really reads, "
+                       "and says so when the body did not move. Nudges are refused while tilted: tilt 0 first. Nose down 12-20 points the dog and rider cameras at the ground "
                        "1-2 m ahead: use it to inspect small items on gravel/grass, the base of a bush, wall or bin, "
                        "and anything a level camera looks over; then rider_photo / camera_frames, and tilt 0 before "
                        "driving. 0 = level. Held until tilt 0, stand, go_to or look_around. "
@@ -194,15 +200,15 @@ TOOLS = [
     },
     {
         "name": "nudge",
-        "description": "Small move without a DimOS goal, slow (0.2 m/s), under the hub brake: first forward_m "
-                       "(negative = back up) and left_m (negative = right), at most 0.4 m together, then turn_deg "
+        "description": "Move without a DimOS goal, slow (0.2 m/s), under the hub brake: first forward_m "
+                       "(negative = back up) and left_m (negative = right), at most 1.0 m together, then turn_deg "
                        "(+ = left, at most 90). For when the dog is too close to something to turn, or a goal "
-                       "overshot: e.g. nudge(forward_m=-0.3) then nudge(turn_deg=90). STRAFE: left_m alone moves the dog sideways without turning (+ = left, - = right): use it to peek past the edge of a bin, bush, pillar or wall while the camera keeps facing the same way, or to slide along a wall; repeat it for more than 0.4 m. The brake still stops it near "
+                       "overshot: e.g. nudge(forward_m=-0.3) then nudge(turn_deg=90). STRAFE: left_m alone moves the dog sideways without turning (+ = left, - = right): use it to peek past the edge of a bin, bush, pillar or wall while the camera keeps facing the same way, or to slide sideways up to a wall: nudge(left_m=1.0) slides until the brake stops it right at the wall, which is how to get the lens against a wall for a look along it. The brake stops every nudge near "
                        "obstacles (result says how far it really moved). Refused in plan only mode; Stop or a stick "
                        "touch aborts it.",
         "input_schema": {"type": "object", "properties": {
-            "forward_m": {"type": "number", "minimum": -0.4, "maximum": 0.4},
-            "left_m": {"type": "number", "minimum": -0.4, "maximum": 0.4},
+            "forward_m": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+            "left_m": {"type": "number", "minimum": -1.0, "maximum": 1.0},
             "turn_deg": {"type": "number", "minimum": -90, "maximum": 90}}, "additionalProperties": False},
     },
     {
@@ -315,7 +321,9 @@ TOOLS += [
         "name": "rider_photo",
         "description": "A full-resolution still (4K, 3840x2160) from the rider phone on the dog's back, for detail: "
                        "you see it at normal size, camera_zoom on its frame id crops the full 4K image (read text, "
-                       "faces, plates, small parts). Takes 1-3 s; another lens than the streaming one takes ~1 s more.",
+                       "faces, plates, small parts). Takes 1-3 s; another lens than the streaming one takes ~1 s more. "
+                       "In a search the result also says whether the photo counted as a line shot (lens against a "
+                       "wall, looking along it) for a thing standing at that wall, and what that thing still needs.",
         "input_schema": {"type": "object", "properties": {
             "lens": {"type": "string", "enum": ["wide", "ultrawide", "tele", "front"],
                      "description": "default: the lens it is streaming (wide). ultrawide = 0.5x, about twice as wide: "
@@ -544,76 +552,78 @@ report. A place the user names that is not tagged: after you reach it, tag_place
 it is instant."""
 
 P_SEARCH_BODY = """What you are up against: small things (a screwdriver is a 20 cm stick, a hammer 30 cm) that can lie in the open \
-or be tucked where one glance does not reach: behind a bin's wheel, in the gap between a pot and a wall, under \
-the edge of a bush, at the foot of a heater. From 2 m away such a spot looks empty. A place counts as searched \
-only when the camera has been close to it, on every side the dog can reach.
+or be tucked where one glance does not reach: behind the wheel or foot of whatever stands at a wall, in the gap \
+between a pot and a wall, under the edge of a bush, behind a pile. From 2 m away such a spot looks empty, and \
+from in front of the thing it cannot be seen at all.
 
-PHASE 1 - SURVEY (the first loop round the property):
-- Purpose: get your bearings: open the whole LiDAR map by driving the open space of every yard, side yard and \
-passage the dog fits into, to its far end, through every open gate, so you know the layout. Drive the open \
-ground fast. But when the loop takes you past things standing at a wall or in a corner (bins, cans, barrels, \
-bushes, trees, pots, AC units), line up on them and look behind them right then, as in PHASE 3: you are already \
-there, and coming back later costs minutes. The harness will not let you drive away from one whose gap you have \
-not photographed.
-- Drive it as routes: go_to(x, y, then=[...]) with waypoints about 1 m in from the walls and fences (perimeter \
-and frontiers give points; map_image shows what is still unknown). The dog drives through all of them without \
-stopping while you work; plan one long route rather than replacing it every few seconds (a new go_to drops the \
-rest). When a route ends, its note lists the openings still unexplored (frontiers): send the next route into them. \
-The survey is over when none is left: the side yards and passages come before any close look, because the item \
-is as likely there as in the yard you started in. Keep going until nothing reachable \
-is left.
-- While it drives: frames_at() shows what the dog just passed. map_note what you see, with its position: every \
-thing an item could lie behind, beside or under (bin, barrel, pot, heater, grill, AC unit, wood pile, bush, \
-furniture: kind object, status seen), and anything that could be an item itself (status candidate). Open ground \
-needs no note.
-- An item lying in the open is often spotted right here: verify it as below, tag it, and go on with the survey.
+The method (a person walks a whole property this way in minutes; follow it in this order):
 
-PHASE 2 - SHORTLIST (a minute): map_notes. Put the close looks in one loop, nearest first: candidates, then the \
-objects standing at walls and in corners, then the rest.
+1. BEARINGS, under a minute. look_around once where you start. Then walk out into the open ground and map_image: \
+where the walls and fences run, what stands along them, where the openings to side yards and passages are.
 
-PHASE 3 - CLOSE LOOKS, one object after another:
-- A thing standing at a wall or fence (bin, barrel, can, bush, tree, pot, AC unit), or in a corner: the gap \
-between it and the wall is where items hide, and a photo from in front of it never shows that gap, however \
-close. You see it only by lining up PARALLEL to the wall and looking DOWN THE LINE. map_note and map_notes give \
-each such object its line_up_missing list: for each open end, a spot (about 0.2 m off the wall, 1 m out along \
-it) and the heading that looks back along the wall at the object. For each one: set_tight(true), go_to the \
-spot, face(yaw_deg=<that heading>) so the dog is parallel to the wall, nudge forward 0.2-0.3 m at a time until \
-the object is right beside the lens (when a nudge does not move the dog, go to 0.1 m steps and keep nudging: \
-the brake stops it only when something is really that close), then shimmy sideways toward the wall in 0.1 m \
-nudges (left_m, negative = right) as far as it lets you, so the lens looks straight into the gap: the wall fills one edge of the picture, the object the other, \
-the gap and the ground behind it in the middle. The brake lets the dog within ~0.1 m of a wall. rider_photo(lens \
-ultrawide), tilt(15) + rider_photo, tilt(0). Look at the photo, then do the next open end. A NOT searched reply is not advice: do the missing line-up right \
-then; the harness refuses a go_to away from that object and a report while it is missing. In a corner the \
-open ends are along each of the two walls. Do this for every object at a wall while you are in that part of the \
-yard, so you never have to come back.
-- A thing in open ground: close photos from two opposite sides, one of them nose-down at its base; pose(lie_down) \
-to look under furniture.
-- Trust the LiDAR brake: it stops the dog short of walls and objects, so closing in to ~0.3 m is expected and \
-safe. "stopped short: the brake" on a nudge means something is that close in that direction: step sideways or \
-turn and keep working toward the view. A sideways nudge can take a couple of seconds to start; repeat it.
-- How a person did it by hand (a wheeled bin at the house wall in a narrow side yard): they walked down the yard \
-along the wall, straight at the bin, and kept going until the lens was right beside it, 0.3 m off its side: wall \
-on one side of the picture, bin on the other, the lens looking into the gap. A few small sideways steps at the \
-bin's edge brought the ground behind its wheel into view, and the item was there. It took under a minute. A photo \
-from 1-1.5 m out had shown nothing.
+2. WALK THE WALLS. Go to the nearest wall with something standing at it (bin, can, barrel, bush, tree, pot, AC \
+unit, wood pile, furniture). The strip between that thing and the wall is where items hide. It shows only in a \
+photo taken with the lens AGAINST THE WALL, looking ALONG it. A photo from in front never shows it, however \
+close; neither does one from the middle of a passage. So at each thing:
+- Stand beside the wall about 1 m before the thing, the dog parallel to the wall, facing the thing. The harness \
+gives you the spot and the heading for each end (line_up_missing: go_to, face_yaw_deg).
+- set_tight(true). nudge(left_m=1.0) or nudge(left_m=-1.0) slides the dog sideways to the wall until the brake \
+stops it a few centimetres off: that is where the lens belongs. nudge(forward_m=...) until the thing is 0.5-1 m \
+ahead of the lens. When a nudge does not move the dog, send it again, smaller (0.1 m): the brake stops it only \
+when something is really that close.
+- rider_photo(lens=ultrawide). A good one has the wall running along one edge of the picture, the thing at the \
+other edge, and the strip between them straight ahead down to the ground behind the thing. The result says \
+whether it counted as a line shot and, if not, what was wrong (too far off the wall, not looking along it).
+- Then the SAME from the thing's other end, looking back at it. A wheel, a foot or the thing's own body hides \
+what lies behind it: from one end you see half the strip. Seen from one end, from further away or in passing is \
+not checked.
+- Before you walk on, turn round (face the opposite heading) and take the same photo down the wall the other \
+way: it is the line shot for the next thing along that wall, and it shows you what comes next.
+- A thing in a corner: one line shot along each of the two walls.
+- A thing at a wall is a hiding place whether or not it looks like one from the yard: do every one you come to.
+Then on to the next thing along the wall, and so round the property, wall by wall, through every opening \
+(frontiers, map_image) into every side yard and passage to its far end. An item is as likely there as where you \
+started. Crossing the open ground between walls shows it to the cameras: frames_at() is what the dog just \
+passed, and an item lying in the open is spotted there.
+
+3. THINGS STANDING IN THE OPEN (heater, fire pit, table, a tree away from the walls): close photos from two \
+opposite sides, one looking down at the base; pose(lie_down) to look under furniture. map_note them searched \
+when done.
+
+The harness keeps the list, not you. It finds the things standing at walls in the LiDAR as the dog moves: \
+map_notes shows them (things_at_walls, with the line-ups still missing), map_image draws them ([WALL todo] and \
+the line-up spots), and a note tells you when the dog arrives next to some. Rules it enforces:
+- Once you photograph one or stop next to it, the dog cannot drive more than 4 m away from it until every open \
+end has its line shot. Backing up for room and going round to its other end are fine.
+- When the ends are in, a photo judge (another model that sees your photos) checks that the strip is really \
+visible in them; its verdict arrives as a note. If it says a view is missing, take that photo. If it says it saw \
+something, verify it at once.
+- An end that truly cannot be reached (the thing touches the wall there, something fills the space), or a thing \
+that is not there (a LiDAR ghost, bare wall): take the closest photo you can and map_note(name, status blocked, \
+x, y, the reason). The judge weighs your reason against the photos.
+- You cannot report an item missing while things at walls are left.
+
+Moving without wasting time: several calls in one turn run in order, so send a whole step at once, for example \
+[go_to(spot), wait(20)] and then [face(heading), nudge(left_m=1.0), nudge(forward_m=0.5), \
+rider_photo(lens=ultrawide)]. Look at the photo, then send the next step. For longer drives go_to(x, y, \
+then=[...]) queues waypoints; any move of yours drops the queue.
+- Trust the LiDAR brake: it stops the dog short of walls and objects, so pressing in until it stops you is \
+expected and safe. "stopped short: the brake" means something is that close in that direction, which at a wall \
+is what you want. A sideways nudge can take a couple of seconds to start.
 - Look at each photo before you move: camera_zoom the still across the ground, strip by strip. You are looking \
-for a handle (wood, red, black, yellow), a metal shaft or head, a straight edge among the stones.
-- map_note the object searched when its views are done. A photo judge (another model) looks at the photos you \
-took of it and decides: the gap between it and the wall, behind its wheels and round its base must be clearly in \
-them. For a thing at a wall that means a down-the-line photo from each end you can reach. When an end truly cannot \
-be reached (the object touches the wall there, something fills the space), say so in the note: the judge weighs \
-that against the photos. A refusal names the missing view and stops your drive: take that photo, then mark again. An object you cannot get round: blocked, with the reason \
-(gap_check numbers).
-- A candidate, here or during the survey: go to about 1 m, get the whole thing in view (from a second side if \
-part of it is hidden), take a nose-down photo, and compare it with the description (colour, material, handle, \
-head). It matches: tag_place(<the item's name>) from where the dog stands, map_note found, and that item is done: \
-never look for it again. It does not match: not_it in a few words, and on.
+for a handle (wood, red, black, yellow), a metal shaft or head, a straight edge among the stones. tilt(15) \
+points the lens further down when the ground right at the thing's base is cut off; tilt(0) before you move.
+- A candidate, anywhere: go to about 1 m, get the whole thing in view (from a second side if part of it is \
+hidden), and compare it with the description (colour, material, handle, head). It matches: tag_place(<the \
+item's name>) from where the dog stands, map_note found, and that item is done: never look for it again. It does \
+not match: map_note not_it in a few words, and on.
 
-Time: go where you have not looked. Never re-check a searched place, and never stand still thinking when a drive \
-could be under way. Items still missing with time left means a hiding spot has not been seen from the right side \
-yet: next_close_looks in map_notes is your list. report only when every item is tagged, or when the time is \
-almost used: what you found, what is searched, what is left. The tags are the positions: report(text, photos=[the \
-close photo of each item]) and leave found out (found is for a single thing located in a fresh frame).
+Time: a thing done properly is never visited again; a skipped end is a missed item and a second trip. Never \
+re-check what is done, and never stand still thinking when the dog could be moving. An item still missing with \
+time left means a strip has not been seen from the right end yet: things_at_walls in map_notes is the list. \
+report only when every item is tagged, or when the time is almost used: what you found, what is done, what is \
+left. The tags are the positions: report(text, photos=[the close photo of each item]) and leave found out \
+(found is for a single thing located in a fresh frame).
 
 In the dark: rider_light(on=true) before photos, off when done."""
 
@@ -728,13 +738,14 @@ resolution). The hub also stores a rider frame every second while the dog moves,
 from (frames_at).
 - The map: the LiDAR builds it as the dog moves (map_image, perimeter, frontiers, clearance, gap_check; locate \
 gives the position of something you see in a dog camera frame).
-- Your notebook (map_note / map_notes): your memory of the property, drawn on map_image. Nothing else remembers \
-for you.
+- Two lists, both drawn on map_image: the harness's list of things standing at walls (it finds them in the \
+LiDAR; map_notes shows what each still needs), and your own notebook (map_note: things in the open, candidates, \
+finds).
 - The clock: every result carries the time used and left. The dog should be driving or the camera looking almost \
 all the time: while it drives you look at frames and plan; you do not wait for it.
 
 Orient first: the task arrives with a frame from every camera on the dog. Say in one line where you are (which \
-yard, where the house, walls and openings are, the light), then start the survey.
+yard, where the house, walls and openings are, the light), then start: bearings, then the walls.
 
 The search:"""
 

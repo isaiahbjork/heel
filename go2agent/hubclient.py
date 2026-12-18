@@ -116,7 +116,7 @@ class HubClient:
         """Send {t: kind, ...} with a fresh id and wait for the answer message (None on timeout / no link)."""
         self._req += 1
         rid = f"ag{self._req}"
-        key_field = "req" if kind in ("goal", "agent_frame", "clearance") else "id"
+        key_field = "req" if kind in ("goal", "agent_frame", "clearance", "local_grid") else "id"
         msg[key_field] = rid
         f = asyncio.get_running_loop().create_future()
         self._waiters[(answer, rid)] = f

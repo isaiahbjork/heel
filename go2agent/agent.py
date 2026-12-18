@@ -22,8 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import chats as chatstore
-from . import detector, extcams, locate, mapimg
+from . import detector, extcams, locate, mapimg, wallobj
 from .hubclient import HubClient, resize_jpeg
+from .ledger import Ledger
 from .tools import PROFILES, SYSTEM, TOOLS
 
 log = logging.getLogger("go2agent")
@@ -76,12 +77,13 @@ VIEW_NEAR_M = 1.3  # a close view: the lens within this of the object's noted po
 VIEW_FAR_M = 2.5
 VIEW_APART_DEG = 100.0  # two close views this far round the object = two sides (the two ends of a thing at a wall)
 GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
-# 12-18: a thing at a wall (bin, barrel, bush, tree) is "searched" only with a photo down the wall line from each
-# open end: lens within LINE_PERP_MAX of the wall, facing back along it (the black can in the gate corner was
-# passed on two front photos 100 deg apart; the gap behind it was never in any photo).
-LINE_OFF_M = 0.2  # where to put the lens: this far off the wall (12-18 demo: 0.1-0.2 m, the wall fills one edge)
-LINE_BACK_M = 1.0  # and this far out along the wall from the thing
-LINE_PERP_MAX = 0.5  # a line shot: lens no further off the wall than this (map noise included)
+# 12-18: things standing at walls are found by the harness in the hub's local obstacle grid (wallobj.py) and kept
+# in a ledger (ledger.py); each needs a photo down the wall line from every open end. Nothing hangs on the agent's
+# notes: in the 09:15 run it stopped writing them ("noting objects at walls seems to trigger required line-ups").
+WALL_SCAN_R = 3.5  # things within this of the dog are looked for at every photo, arrival and go_to
+HOLD_MAX_REFUSALS = 3  # the hold on a started thing is released (as unfinished) after this many refused go_to's ...
+HOLD_MAX_S = 90.0  # ... and this long on it: a junk find can cost time, never the run
+JUDGE_MAX_ROUNDS = 3  # judge refusals per thing before it is released as unfinished
 JUDGE_MODEL = os.environ.get("GO2AGENT_JUDGE_MODEL", "claude-opus-5-5")  # "" = off (geometry rule only)
 JUDGE_MAX_PHOTOS = 6
 JUDGE_TIMEOUT_S = 40.0
@@ -237,6 +239,12 @@ class Task:
     model: str = ""  # per task (heelbench picks it); "" = MODEL
     effort: str = ""
     tagged: list = field(default_factory=list)  # tag_place names this task (found items: no more scrubber leads)
+    walls: Ledger = field(default_factory=Ledger)  # things standing at walls, kept by the harness (search)
+    walls_scan_t: float = 0.0
+    walls_miss: int = 0
+    walls_off: bool = False  # the hub has no local grid
+    walls_told: tuple = ((), 0.0)  # the last THINGS AT A WALL HERE note: ids, time
+    judge_usd: float = 0.0  # photo judge calls (Opus), added to the task cost
     mem_hits: list = field(default_factory=list)
     paused_at: list = field(default_factory=list)  # (x, y) of detector hits already shown to Claude
     found: dict | None = None
@@ -307,7 +315,7 @@ class Agent:
         if t is not None and self.runner is not None and not self.runner.done():
             st = {"status": "working", "model": MODEL, "effort": EFFORT, "id": t.id, "task": t.text[:200], "step": t.step,
                   "calls": t.calls, "viewpoints": _vps(t), "chat": t.chat, "queued": len(t.inbox),
-                  "cost_usd": round(_cost(t.usage, t.model), 3), "elapsed_s": round(time.time() - t.t0),
+                  "cost_usd": round(_cost(t.usage, t.model) + t.judge_usd, 3), "elapsed_s": round(time.time() - t.t0),
                   "cap": {"cost_usd": MAX_COST_USD, "minutes": MAX_TASK_MIN}}
         else:
             self.status = self._base_status()
@@ -580,7 +588,7 @@ class Agent:
                 " (the user sees the cost live and can Stop). Work until the task is done.")
 
     def _over_cap(self, t: Task) -> str | None:
-        c, m = _cost(t.usage, t.model), (time.time() - t.t0) / 60.0
+        c, m = _cost(t.usage, t.model) + t.judge_usd, (time.time() - t.t0) / 60.0
         if MAX_COST_USD and c >= MAX_COST_USD:
             return f"${c:.2f} spent (cap ${MAX_COST_USD:g})"
         if MAX_TASK_MIN and m >= MAX_TASK_MIN:
@@ -955,6 +963,16 @@ class Agent:
         mark = {"seen": "todo", "candidate": "?", "searched": "ok", "not_it": "x", "found": "FOUND", "blocked": "blocked"}
         notes = [{"name": f"[{mark.get(n['status'], n['status'])}] {n['name']}"[:24], "x": n["x"], "y": n["y"]}
                  for n in t.notebook]  # your own notebook, drawn like places
+        if self._searching(t) and not t.walls_off:  # the harness's list of things at walls, and where to line up
+            await self._wall_scan(t, "map")
+            for o in t.walls.objs:
+                tag = {"pending": "WALL todo", "judging": "WALL judging", "done": "WALL ok", "blocked": "WALL blocked",
+                       "unfinished": "WALL unfinished"}[o["status"]]
+                notes.append({"name": f"[{tag}] #{o['id']}", "x": o["x"], "y": o["y"]})
+            for o in t.walls.pending(pose["x"], pose["y"])[:5]:
+                for e in Ledger.line_up(o):
+                    notes.append({"name": f"line-up #{o['id']} face {e['face_yaw_deg']}", "x": e["go_to"][0],
+                                  "y": e["go_to"][1]})
         png, meta = await asyncio.to_thread(
             mapimg.render, pose, grid=self.hub.grid, cloud=cloud, coverage=cov, places=list(places) + notes,
             hits=t.mem_hits,
@@ -983,10 +1001,11 @@ class Agent:
             hits = self._detect(t, j, pose)
             fid = await self._shown(t, j, pose, src="camera_frames")
             self._shot(t, fid, "dog")
+            wall = await self._wall_photo(t, fid, "dog") if k == 0 else ""
             content.append(img_block(j))
             content.append({"type": "text", "text": self._frame_note(t, fid) + " " +
                             json.dumps({"frame_id": fid, "pose": _r(pose), "center_range_m": self._center_range(pose),
-                                        "detector": hits})})
+                                        "detector": hits}) + (" " + wall if wall else "")})
             if k + 1 < n:
                 await asyncio.sleep(0.4)
         return content
@@ -1101,11 +1120,20 @@ class Agent:
                                    params={"pitch": math.radians(p)})
         if not r or not r.get("ok"):
             return f"tilt refused: {(r or {}).get('reason') or 'no answer from the hub'}", True
+        first = abs(p) > 0.05 and abs(t.tilt_deg) <= 0.05
         t.posed = "tilt" if abs(p) > 0.05 else None
         t.tilt_deg = p
-        await asyncio.sleep(2.0 if abs(p) > 0.05 else 1.0)  # balance stand + the pitch (~1.5 s on the dog, 12-18)
+        # a first tilt: BalanceStand, 1.5 s, then the pitch (hub agenthook, recipe measured on the dog 12-18)
+        await asyncio.sleep(3.3 if first else (1.5 if abs(p) > 0.05 else 1.0))
         self.check()
-        return json.dumps({"pitch_deg": p, "note": "body pitched (+ = nose down: 0.26 rad read +14.5 deg on the IMU 12-18; held until tilt(0)); the camera "
+        rpy = self.hub.state.get("rpy")
+        now = round(math.degrees(float(rpy[1])), 1) if isinstance(rpy, list) and len(rpy) == 3 else None
+        if now is not None and abs(p) > 5 and abs(now) < abs(p) * 0.5:
+            t.tilt_deg = 0.0 if abs(now) < 3 else now
+            return (f"the body did not pitch: asked {p} deg, the IMU reads {now} deg. Do not count on the tilt for "
+                    "this photo: back up 0.3 m instead so the ground at the object's base is in the picture, or "
+                    "try tilt once more."), True
+        return json.dumps({"pitch_deg": p, "imu_pitch_deg": now, "note": "body pitched (+ = nose down: 0.26 rad read +14.5 deg on the IMU 12-18; held until tilt(0)); the camera "
                            "model in locate assumes no pitch, so measure positions level (tilt 0)"})
 
     async def tool_camera_zoom(self, t: Task, x, y, w, h, frame=None):
@@ -1186,10 +1214,9 @@ class Agent:
                 pts.append({"x": round(float(q["x"]), 2), "y": round(float(q["y"]), 2)})
             except (KeyError, TypeError, ValueError):
                 continue
-        for q in [{"x": x, "y": y}] + pts:  # every waypoint: a route must not carry the dog away either
-            stay = await self._leave_check(t, q["x"], q["y"])
-            if stay:
-                return stay, True
+        stay = await self._leave_check(t, [{"x": x, "y": y}] + pts)  # a route must not carry the dog away either
+        if stay:
+            return stay, True
         if not pts or self.plan_only():
             return await self._go_to(t, x, y, stop_m=stop_m, plan=plan, sure=sure, accept_route=accept_route)
         t.queue, t.route = pts, {"n": len(pts) + 1, "done": 0, "skipped": []}
@@ -1209,68 +1236,49 @@ class Agent:
     def _left_s(self, t: Task) -> float | None:
         return None if not t.limit_min else t.limit_min * 60.0 - (time.time() - t.t0)
 
-    async def _wall_todo(self, t: Task, near_xy=None, r: float = 99.0) -> list[tuple[dict, list]]:
-        """Notebook objects at a wall whose down-the-line photos are still missing (optionally only those within r
-        of near_xy), nearest first, with the missing line-up spots."""
-        if near_xy is None:
-            cand = self._todo(t)
-        else:
-            cand = [n for n in self._todo(t) if math.hypot(n["x"] - near_xy[0], n["y"] - near_xy[1]) <= r]
-        if not cand:
-            return []
-        occ = await self._wall_occ()
-        out = []
-        for n in cand:
-            lu = self._line_up(t, n["x"], n["y"], occ)
-            if lu:
-                out.append((n, lu))
-        return out
-
-    async def _leave_check(self, t: Task, x, y) -> str | None:
-        """12-18: the agent took a few photos at the side-yard bins, drove off, then marked them searched; the
-        refusals came after it had left and it answered "that's fine". A search does not leave an object at a wall
-        with line shots missing: go_to further than LEAVE_R from it is refused (moves near it are fine). Way out:
-        the line shots, or map_note blocked with the reason. Off in the last LEAVE_LAST_S of the time."""
-        if t.profile != "search" or self.plan_only():
+    async def _leave_check(self, t: Task, pts: list) -> str | None:
+        """12-18: the agent took a few photos at the side-yard bins, drove off, and called them checked. Once the
+        dog has started on a thing at a wall (a photo of it, or a stop next to it), it does not drive further than
+        LEAVE_R from it until its line shots are done, the judge accepted a reason, or the last LEAVE_LAST_S of
+        the time. Backing up for room and going round to its other end stay possible; short hops away do not add
+        up (the goal must not be further from it than the dog is now). pts: the goal and every route waypoint.
+        Never a deadlock: after HOLD_MAX_REFUSALS refusals and HOLD_MAX_S on it, it is released as unfinished."""
+        if not self._searching(t) or t.walls_off:
             return None
         left = self._left_s(t)
         if left is not None and left < LEAVE_LAST_S:
             return None
         p = self.pose()
-        if not p:
+        await self._wall_scan(t, "go_to")
+        o = t.walls.current(p["x"], p["y"])
+        if o is None:
             return None
-        try:
-            x, y = float(x), float(y)
-        except (TypeError, ValueError):
-            return None
-        # Sticky: once the dog has been within LEAVE_R of a wall object with shots missing, that object holds it
-        # until done or blocked. Backing up for room, or going round it to the far end, is fine (goal within
-        # LEAVE_R of it); a goal further away is refused however it is split into hops, and if the dog got further
-        # out anyway (nudges) every goal must lead back toward it.
-        eng = t.__dict__.setdefault("_engaged", set())
-        todo = await self._wall_todo(t)
-        for n, _lu in todo:
-            if math.hypot(n["x"] - p["x"], n["y"] - p["y"]) <= LEAVE_R:
-                eng.add(n["name"].lower())
-        here = []
-        for n, lu in todo:
-            if n["name"].lower() not in eng:
+        d_now = math.hypot(o["x"] - p["x"], o["y"] - p["y"])
+        far = False
+        for q in pts:
+            try:
+                d_goal = math.hypot(o["x"] - float(q["x"]), o["y"] - float(q["y"]))
+            except (KeyError, TypeError, ValueError):
                 continue
-            d_goal = math.hypot(n["x"] - x, n["y"] - y)
-            d_now = math.hypot(n["x"] - p["x"], n["y"] - p["y"])
             if d_goal > max(LEAVE_R, d_now + 0.3) or (d_now > LEAVE_R and d_goal > LEAVE_R):
-                here.append((n, lu))
-        if not here:
+                far = True
+        if not far:
             return None
-        rows = "; ".join(f"'{n['name']}': " + ", ".join(
-            f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) face(yaw_deg={e['face_yaw_deg']})"
-            for e in lu) for n, lu in here[:3])
-        return ("not moving away yet: you are next to object(s) at a wall whose gap you have not photographed down "
-                f"the wall line: {rows}. Do them now, while you are here: set_tight(true), go_to the spot, face that "
-                "heading (parallel to the wall), nudge forward 0.2-0.3 m at a time until the brake stops you, shimmy "
-                "toward the wall in 0.1 m nudges, rider_photo(lens=ultrawide), tilt(15) + rider_photo, tilt(0), look "
-                "at the photo; then map_note it searched. Moves near it are allowed. If a spot cannot be reached, "
-                "map_note the object blocked with the reason (gap_check / clearance numbers).")
+        o["refused"] += 1
+        if o["refused"] >= HOLD_MAX_REFUSALS and time.time() - (o["engaged"] or 0) >= HOLD_MAX_S:
+            o["status"] = "unfinished"
+            log.info("wall hold released, unfinished: %s", Ledger.label(o))
+            return None
+        lu = self._lineups(o)
+        need = f" The photo judge asked for: {o['need']}." if o["need"] else ""
+        return (f"not moving away yet: you started on {Ledger.label(o)} and the strip between it and its wall is "
+                f"not photographed down the wall line.{need}"
+                + (f" Missing: {lu}." if lu else "")
+                + " Do it now: go_to that spot, face that heading (the dog parallel to the wall), set_tight(true), "
+                  "nudge(left_m=+-1.0) sideways to the wall until the brake stops you, nudge forward until the "
+                  "object is 0.5-1 m ahead, rider_photo(lens=ultrawide); the result says whether it counted. Moves "
+                  "near it are allowed. If an end truly cannot be reached, or nothing stands there, take the "
+                  "closest photo you can and map_note it blocked (x, y, the reason): the photo judge decides.")
 
     async def _go_to(self, t: Task, x, y, stop_m: float = 0.0, plan=None, sure: bool = False,
                      accept_route: bool = False, _gen: int | None = None):
@@ -1437,10 +1445,13 @@ class Agent:
         if t.route is not None:  # a route leg: no note per leg, the next waypoint goes out at once
             self._route_leg(t, info["gx"] if info else None, info["gy"] if info else None, content, err)
             if t.queue:
+                self._spawn(t, self._wall_scan(t, "leg"))  # what stands at walls along the route goes on the list
                 self._spawn(t, self._route_next(t, t.route_gen))
             else:
                 self._route_end(t)
+                self._spawn(t, self._wall_arrive(t))
             return
+        self._spawn(t, self._wall_arrive(t))
         head = f"DRIVE ENDED (goal {info['n']} ({info['gx']}, {info['gy']}))" if info else "DRIVE ENDED"
         head += " with a problem:" if err else ":"
         blocks = [{"type": "text", "text": head}]
@@ -1878,7 +1889,7 @@ class Agent:
             why = await self._restand(t)
             if why:
                 return f"could not stand up before the nudge: {why}", True
-        r = await self.hub.request("agent_nudge", "agent_nudge_result", 15.0, dx=dx, dy=dy, dyaw=math.radians(dyaw))
+        r = await self.hub.request("agent_nudge", "agent_nudge_result", 25.0, dx=dx, dy=dy, dyaw=math.radians(dyaw))
         self.check()
         if r is None:
             return "no answer from the hub", True
@@ -2086,17 +2097,14 @@ class Agent:
         return out
 
     async def _searched_check(self, t: Task, name: str, kind: str, x: float, y: float) -> str | None:
-        """None = the photos back "searched"; else why not, and where the next view is."""
+        """None = the photos back "searched"; else why not, and where the next view is. For what the wall ledger
+        does not hold (areas, free-standing objects): a view within 2.5 m / close photos from two sides."""
         vs = self._views(t, x, y)
         if kind == "area":
             if vs:
                 return None
             return (f"NOT searched yet: none of your photos (rider_photo / camera_frames) looked at ({x}, {y}) from "
                     f"within {VIEW_FAR_M} m. Go there and photograph the ground, then mark it.")
-        occ = await self._wall_occ()
-        line = self._line_check(t, name, x, y, occ)
-        if line != "free":
-            return line  # None (done) or what is missing; a thing at a wall is judged by its line shots only
         close = sorted((v for v in vs if v["d"] <= VIEW_NEAR_M), key=lambda v: v["d"])
 
         def apart(a, b):
@@ -2111,148 +2119,269 @@ class Agent:
         else:
             sides = sorted({self._side(v["from_deg"]) for v in close})
             have = f"your close photos are all from one side (from the {' / '.join(sides)}, nearest {close[0]['d']} m)"
+            got = await self._local_occ()
+            occ = got[0] if got else None
             cand = []
             for d_deg in (180, 110, -110):
                 a = math.radians(close[0]["from_deg"] + d_deg)
                 px, py = x + 0.9 * math.cos(a), y + 0.9 * math.sin(a)
                 if occ is None or not occ.at(px, py):
                     cand.append(f"({px:.1f}, {py:.1f}) [from the {self._side(math.degrees(a))}]")
-            spots = (" Spots for the missing view, by the map: " + " or ".join(cand[:2]) + "." if cand else
-                     " The map shows no free spot on the other sides: check with clearance() / gap_check.")
+            spots = (" Spots for the missing view, by the LiDAR: " + " or ".join(cand[:2]) + "." if cand else
+                     " The LiDAR shows no free spot on the other sides: check with clearance() / gap_check.")
         return (f"NOT searched yet: '{name}': {have}. An item can be completely hidden on the side you have not "
-                f"seen (behind a wheel, in the gap between the object and a wall). 'searched' needs photos from within "
-                f"{VIEW_NEAR_M} m from two sides at least {VIEW_APART_DEG:.0f} deg apart. For a thing standing at a "
-                "wall those are its two ENDS: set_tight(true), stand close to the wall ~1 m before the object, "
-                "facing along the wall so the lens looks down the gap between wall and object, nudge in until it is "
-                "right beside the lens, rider_photo (lens ultrawide when that close), tilt(15) + rider_photo, "
-                "tilt(0); then the same from the far end." + spots + " Until then keep it 'seen'. If no other side "
-                "can be reached, mark it blocked and say why.")
+                f"seen. 'searched' needs photos from within {VIEW_NEAR_M} m from two sides at least "
+                f"{VIEW_APART_DEG:.0f} deg apart, one of them nose down at its base." + spots + " Until then keep "
+                "it 'seen'. If no other side can be reached, mark it blocked and say why.")
 
-    def _line_ends(self, x: float, y: float, occ) -> list[dict]:
-        """For a thing at a wall: each open end of each wall it stands at, with the spot to shoot down the line from
-        (lens LINE_OFF_M off the wall, LINE_BACK_M along it from the thing) and the heading that looks back along the
-        wall at it. An end is closed when the map shows something in the way along the wall (a corner, a gate post)."""
-        ends = []
-        walls = locate.walls_near(occ, x, y)
+    # ---- things standing at walls: the harness's own list (wallobj.py finds them, ledger.py keeps them) -------
+    def _searching(self, t: Task) -> bool:
+        return t.profile == "search" and not self.plan_only()
 
-        def behind_other(w, px, py):  # the spot is past (or in) another wall of a corner
-            return any(o is not w and (px - o["cx"]) * o["nx"] + (py - o["cy"]) * o["ny"] < 0.3 for o in walls)
-        for w in walls:
-            ux, uy, nx, ny, off = w["ux"], w["uy"], w["nx"], w["ny"], w["off"]
-            # a point on the lens line: LINE_OFF_M off the wall, level with the thing
-            bx, by = x - nx * (off - LINE_OFF_M), y - ny * (off - LINE_OFF_M)
-            for s in (1, -1):
-                ex, ey = s * ux, s * uy
-                # probe for a corner / post along the wall 0.45 m off it (closer, the wall's own cells hit)
-                qx, qy = x - nx * (off - 0.45), y - ny * (off - 0.45)
-                closed = occ is not None and any(occ.at(qx + ex * r, qy + ey * r) for r in (0.7, 0.9, 1.1, 1.3))
-                sx, sy = bx + ex * LINE_BACK_M, by + ey * LINE_BACK_M
-                closed = closed or behind_other(w, sx, sy) or behind_other(w, bx + ex * 0.6, by + ey * 0.6)
-                ends.append({"wall": w, "e": (ex, ey), "spot": (round(sx, 1), round(sy, 1)),
-                             "yaw": round(math.degrees(math.atan2(-ey, -ex))), "closed": closed,
-                             "end": self._side(math.degrees(math.atan2(ey, ex)))})
-        return ends
-
-    def _line_shot(self, s: dict, x: float, y: float, end: dict) -> bool:
-        """Was photo s taken down the wall line from this end: lens close to the wall, out along it, facing back
-        along the wall at the thing?"""
-        w = end["wall"]
-        ex, ey = end["e"]
-        perp = (s["x"] - w["cx"]) * w["nx"] + (s["y"] - w["cy"]) * w["ny"]
-        along = (s["x"] - x) * ex + (s["y"] - y) * ey
-        facing = math.cos(s["yaw"]) * -ex + math.sin(s["yaw"]) * -ey
-        return 0.0 < perp <= LINE_PERP_MAX and 0.2 <= along <= 2.5 and facing >= math.cos(math.radians(30))
-
-    def _line_check(self, t: Task, name: str, x: float, y: float, occ):
-        """'free' = not at a wall (the two-sides rule applies); None = every open end has its line shot; else the
-        refusal naming the missing end, where to stand and which way to face."""
-        ends = self._line_ends(x, y, occ)
-        open_ = [e for e in ends if not e["closed"]]
-        if not open_:
-            return "free"
-        missing = [e for e in open_ if not any(self._line_shot(s, x, y, e) for s in t.shots)]
-        if not missing:
+    async def _local_occ(self):
+        """(occupancy grid, raw answer) from the hub's obstacle memory around the dog: the last 60 s of LiDAR, so
+        no odometry drift in it (the session map of the 12-18 09:15 run had every wall twice). None: not there."""
+        r = await self.hub.request("local_grid", "local_grid_result", 2.0)
+        if not r or not r.get("ok"):
             return None
-        done = [e["end"] for e in open_ if e not in missing]
-        m = missing[0]
-        walls = len({id(e["wall"]) for e in ends})
-        return (f"NOT searched yet: '{name}' stands {m['wall']['off']} m off a wall"
-                f"{' (in a corner)' if walls > 1 else ''}. The gap between it and the wall is only seen by "
-                f"looking DOWN THE WALL LINE from each open end; front photos do not show it, however close. "
-                f"{'Done: from the ' + ' / '.join(done) + ' end. ' if done else ''}"
-                f"Missing: the {m['end']} end ({len(missing)} of {len(open_)} open ends missing). Line up: "
-                f"go_to({m['spot'][0]}, {m['spot'][1]}) (about {LINE_OFF_M} m off the wall, {LINE_BACK_M} m out "
-                f"along it), face(yaw_deg={m['yaw']}) so the dog is parallel to the wall and looking along it at "
-                f"the object, set_tight(true), nudge forward in 0.2-0.3 m steps until the brake stops you, then "
-                f"nudge sideways toward the wall in 0.1 m steps (the LiDAR brake protects it) so the lens looks "
-                f"straight into the gap; rider_photo(lens=ultrawide), tilt(15) + rider_photo, tilt(0). Look at "
-                f"the photo before you move on. This is not advice: do it now, before anything else; the harness will not let the dog "
-                f"drive away from it or report while it is missing. If an end cannot be reached, map_note it blocked "
-                f"with the reason.")
+        import zlib
 
-    async def _judge_searched(self, t: Task, name: str, x: float, y: float, note: str, geo: str | None):
-        """12-18: an Opus judge looks at the photos and decides 'searched'. Geometry cannot tell an end that
-        is physically blocked (blue bin against the house wall: one clean line shot, the other end has no room)
-        from one that was skipped. Returns (ok, reason) or None when no judge (no client / no photos / API error:
-        the geometry rule decides)."""
+        import numpy as np
+        n = int(r["n"])
+        st = np.frombuffer(zlib.decompress(base64.b64decode(r["b64"])), np.uint8).reshape(n, n)
+        return locate.Occ((st == 2).T.copy(), float(r["res"]), float(r["ox"]), float(r["oy"])), r
+
+    async def _wall_scan(self, t: Task, why: str, keep: bool = False) -> None:
+        """Look for things standing at walls around the dog and put them in the ledger."""
+        if not self._searching(t) or t.walls_off:
+            return
+        now = time.time()
+        if now - t.walls_scan_t < 1.0:
+            return
+        t.walls_scan_t = now
+        got = await self._local_occ()
+        if got is None:
+            t.walls_miss += 1
+            if t.walls_miss >= 2:
+                t.walls_off = True  # a hub without the obstacle memory: the notebook rules only
+                log.info("wall ledger off: the hub does not answer local_grid")
+            return
+        t.walls_miss = 0
+        occ, raw = got
+        p = self.pose()
+        try:
+            found = await asyncio.to_thread(wallobj.find, occ, p["x"], p["y"], WALL_SCAN_R)
+        except Exception:
+            log.exception("wall scan")
+            return
+        new = t.walls.merge(found, now)
+        if keep or new:  # the raw grid, for replaying the finder offline
+            log.info("wallgrid %s", json.dumps({"why": why, "pose": _r(p), "res": raw["res"], "n": raw["n"],
+                                               "ox": raw["ox"], "oy": raw["oy"], "b64": raw["b64"]}))
+        log.info("wallscan %s: %d here, %d new, ledger %s", why, len(found), len(new), t.walls.counts())
+
+    @staticmethod
+    def _lineups(o: dict) -> str:
+        return "; ".join(f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) "
+                         f"face(yaw_deg={e['face_yaw_deg']})" for e in Ledger.line_up(o))
+
+    async def _wall_photo(self, t: Task, fid, lens) -> str:
+        """After a deliberate photo: refresh the ledger, count line shots, start the judge. -> text for the tool
+        result: whether the photo counted and what the thing in front of the dog still needs."""
+        if not self._searching(t) or not t.shots or t.walls_off:
+            return ""
+        await self._wall_scan(t, "photo", keep=True)
+        s = t.shots[-1]
+        r = t.walls.on_photo(s["x"], s["y"], s["yaw"], fid, lens, time.time())
+        out = []
+        for o, e in r["hits"]:
+            out.append(f"LINE SHOT counted for {Ledger.label(o)}, from the "
+                       f"{self._side(math.degrees(math.atan2(e['ey'], e['ex'])))} end.")
+        judge = list(r["completed"])
+        near = r["near"]
+        if near is not None and near not in judge and near["status"] == "pending" and near["need"] \
+                and not Ledger.missing(near):
+            judge.append(near)  # the new photo the judge asked for
+        for o in judge:
+            o["status"] = "judging"
+            self._spawn(t, self._wall_verdict(t, o))
+            out.append(f"{Ledger.label(o)}: the photo judge is looking at your photos of it now; its verdict "
+                       "arrives as a note. Look at them yourself too.")
+        if near is not None and near["status"] == "pending":
+            if r["why"]:
+                out.append(f"This photo is NOT a line shot for {Ledger.label(near)}: {r['why']}.")
+            lu = self._lineups(near)
+            if lu:
+                out.append(f"{Ledger.label(near)} still needs a photo down the wall line {lu}.")
+            elif near["need"]:
+                out.append(f"{Ledger.label(near)}: the judge asked for: {near['need']}")
+        return " ".join(out)
+
+    async def _wall_arrive(self, t: Task) -> None:
+        """A drive ended: what stands at a wall right here goes on the list, and the agent is told at once."""
+        if not self._searching(t):
+            return
+        await self._wall_scan(t, "arrive", keep=True)
+        if self.task is not t or self.runner is None or self.runner.done():
+            return
+        p = self.pose()
+        t.walls.on_stop(p["x"], p["y"], time.time())
+        near = [o for o in t.walls.pending(p["x"], p["y"])
+                if math.hypot(o["x"] - p["x"], o["y"] - p["y"]) <= WALL_SCAN_R][:3]
+        ids = tuple(o["id"] for o in near)
+        if not near or (ids == t.walls_told[0] and time.time() - t.walls_told[1] < 25.0):
+            return
+        t.walls_told = (ids, time.time())
+        rows = "; ".join(f"{Ledger.label(o)}, {math.hypot(o['x'] - p['x'], o['y'] - p['y']):.1f} m away: "
+                         + (self._lineups(o) or o["need"] or "a close photo of it") for o in near)
+        txt = ("THINGS AT A WALL HERE (the harness sees them in the LiDAR): " + rows + ". The strip between each "
+               "and its wall is where items hide; it shows only in a photo taken with the lens against the wall, "
+               "looking along it, from each open end. Do them now, nearest first: go_to the spot, face that "
+               "heading, set_tight(true), nudge(left_m=+-1.0) sideways to the wall until the brake stops you, "
+               "nudge forward until the object is 0.5-1 m ahead, rider_photo(lens=ultrawide). Once you take a "
+               "photo of one, the dog cannot leave it until its ends are done or the judge accepts your reason.")
+        t.notes.append([{"type": "text", "text": txt}])
+        log.info("%s", txt[:300])
+        t.wake.set()
+
+    async def _stop_if_leaving(self, t: Task, x: float, y: float) -> str:
+        """12-18: a refusal must not let the dog carry on to its next spot."""
+        if not (t.route or t.drive is not None):
+            return ""
+        p = self.pose()
+        if math.hypot(p["x"] - x, p["y"] - y) > 2 * LEAVE_R:
+            return ""
+        self._route_clear(t)
+        await self._drop_drive(t)
+        t.goal_active = True
+        await self._stop_goal()
+        return " Your drive was stopped: go back and take it."
+
+    async def _judge_call(self, t: Task, name: str, rows: list, note: str, geo: str):
+        """The photo judge (12-18): another model looks at the photos (rows: [(frame id, caption)]) and
+        decides whether the ground at the object has been seen. -> (ok, answer dict), or None when there is no
+        judge (no client, no photo could be loaded, API error): the caller's geometry rule decides then."""
         client = self.client() if JUDGE_MODEL else None
         if client is None:
             return None
-        vs = sorted(self._views(t, x, y), key=lambda v: v["d"])
-        ids, seen = [], set()
-        line = {s["fid"] for s in t.shots for e in self._line_ends(x, y, t.__dict__.get("_judge_occ"))
-                if not e["closed"] and self._line_shot(s, x, y, e)}
-        for v in sorted(vs, key=lambda v: (v["frame"] not in line, v["d"])):
-            if v["frame"] in seen or v["frame"] is None:
-                continue
-            seen.add(v["frame"])
-            ids.append(v)
-            if len(ids) >= JUDGE_MAX_PHOTOS:
-                break
-        if not ids:
-            return None
         content = []
-        for v in ids:
-            f = t.frames.get(v["frame"]) or {}
+        for fid, cap in rows[:JUDGE_MAX_PHOTOS]:
+            f = t.frames.get(fid) or {}
             img = f.get("full") or f.get("jpeg")
-            if img is None and v["frame"] > 0:
-                img = await self.hub.get_bytes(f"/memory/frame/{v['frame']}.jpg", 4.0)
+            if img is None and isinstance(fid, int) and fid > 0:
+                img = await self.hub.get_bytes(f"/memory/frame/{fid}.jpg", 4.0)
             if not img:
                 continue
-            content.append({"type": "text", "text": f"photo {v['frame']}: lens {v['d']} m from the object, looking "
-                            f"from the {self._side(v['from_deg'])}{', DOWN THE WALL LINE' if v['frame'] in line else ''}"
-                            f"{', nose down' if v['nose_down'] else ''}"})
+            content.append({"type": "text", "text": cap})
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                         "data": base64.b64encode(img).decode()}})
         if not content:
             return None
         content.append({"type": "text", "text": (
-            f"Object: '{name}'. The search agent says it is searched; its note: \"{note or '(none)'}\".\n"
-            f"Map check: {geo or 'no wall next to it; close photos from two sides are the rule'}.\n"
+            f"Object: '{name}'. The search agent's claim / note: \"{note or '(none)'}\".\n"
+            f"What the LiDAR says: {geo}.\n"
             "You judge one thing: across these photos, has the ground where a small tool (screwdriver, hammer) "
             "could hide at this object been seen clearly: the gap between the object and any wall or fence, "
             "behind its wheels, around its base? An end that the photos show is truly blocked (no room for the "
             "dog: the object touches the wall, another object fills it) needs no photo from there, if the photos "
-            "show the ground from the other end well enough. Do not accept a front view of a gap that is only "
-            "visible from along the wall. Reply with JSON only: {\"searched\": true|false, \"reason\": \"<one "
-            "sentence: what is seen / what is not>\", \"look_from\": \"<if false: where the missing view must be "
-            "taken from, e.g. 'the north-east end, along the house wall'>\", \"item_seen\": \"<photo id + what, if "
-            "any tool-like thing is visible, else empty>\"}")})
+            "show the ground from the other end well enough. A wheel or a foot of the object hides what lies "
+            "behind it: a gap seen from one end only is not seen. Do not accept a front view of a gap that is "
+            "only visible from along the wall. If the claim is that nothing stands there (LiDAR noise, bare "
+            "wall), accept it when a photo shows that. Reply with JSON only: {\"searched\": true|false, "
+            "\"reason\": \"<one sentence: what is seen / what is not>\", \"look_from\": \"<if false: where the "
+            "missing view must be taken from, e.g. 'the north-east end, along the house wall'>\", \"item_seen\": "
+            "\"<photo id + what, if any tool-like thing is visible, else empty>\"}")})
         try:
             r = await asyncio.wait_for(client.messages.create(
                 model=JUDGE_MODEL, max_tokens=4000, messages=[{"role": "user", "content": content}]), JUDGE_TIMEOUT_S)
             u = r.usage
-            t.__dict__["judge_usd"] = t.__dict__.get("judge_usd", 0.0) + (
-                (u.input_tokens or 0) * 4 + (u.output_tokens or 0) * 20) / 1e6
+            t.judge_usd += ((u.input_tokens or 0) * 4 + (u.output_tokens or 0) * 20) / 1e6
+            t.usage["judge_usd"] = round(t.judge_usd, 4)  # heelbench adds it to the run's cost
             txt = "".join(getattr(b, "text", "") or "" for b in r.content if getattr(b, "type", "") == "text")
-            log.info("judge raw %s (%s): %s", name, r.stop_reason, txt[:400].replace("\n", " "))
             m = re.search(r"\{.*\}", txt, re.S)
             d = json.loads(m.group(0)) if m else {}
-            log.info("judge %s: %s", name, d)
+            log.info("judge %s (%s): %s", name, r.stop_reason, d)
+            if "searched" not in d:
+                return None
             return bool(d.get("searched")), d
         except Exception:
             log.exception("judge")
             return None
+
+    async def _judge_searched(self, t: Task, name: str, x: float, y: float, note: str):
+        """The judge for a notebook object the wall ledger does not hold."""
+        rows, seen = [], set()
+        for v in sorted(self._views(t, x, y), key=lambda v: v["d"]):
+            if v["frame"] in seen or v["frame"] is None:
+                continue
+            seen.add(v["frame"])
+            rows.append((v["frame"], f"photo {v['frame']}: lens {v['d']} m from the object, looking from the "
+                         f"{self._side(v['from_deg'])}{', nose down' if v['nose_down'] else ''}"))
+        if not rows:
+            return None
+        return await self._judge_call(t, name, rows, note, "not listed as standing at a wall; close photos from "
+                                      "two sides are the rule")
+
+    async def _wall_judge(self, t: Task, o: dict, claim: str | None):
+        """The judge for a thing at a wall, with every photo the agent took of it (line shots first)."""
+        line = {e["shot"] for e in o["ends"] if e.get("shot") is not None}
+        ids = [f for f in o["photos"] if f in line] + [f for f in reversed(o["photos"]) if f not in line]
+        shots = {s["fid"]: s for s in t.shots}
+        rows = []
+        for fid in ids:
+            s = shots.get(fid)
+            if s is None:
+                continue
+            d = math.hypot(s["x"] - o["x"], s["y"] - o["y"])
+            frm = self._side(math.degrees(math.atan2(s["y"] - o["y"], s["x"] - o["x"])))
+            rows.append((fid, f"photo {fid}: lens {d:.1f} m from the object, looking from the {frm}"
+                         f"{', DOWN THE WALL LINE' if fid in line else ''}{', nose down' if s['tilt'] >= 10 else ''}"))
+        if not rows:
+            return False, {"reason": "none of your photos shows it from within 3 m.",
+                           "look_from": "close to it, along the wall"}
+
+        def names(es):
+            return ", ".join(self._side(math.degrees(math.atan2(e["ey"], e["ex"]))) for e in es) or "none"
+        open_, miss = Ledger.open_ends(o), Ledger.missing(o)
+        geo = (f"it stands {o['gap']} m off a wall{' in a corner' if o.get('corner') else ''}, {o['len']} m long; "
+               f"ends that look open: {names(open_)}; line shots taken from: {names([e for e in open_ if e not in miss])}; "
+               f"not taken from: {names(miss)}")
+        return await self._judge_call(t, Ledger.label(o), rows, claim if claim is not None else
+                                      "(the harness asks: every end that looks open has a line shot)", geo)
+
+    async def _wall_verdict(self, t: Task, o: dict) -> None:
+        """Background: the judge's look at a thing whose line shots are complete. The verdict is a note."""
+        res = await self._wall_judge(t, o, None)
+        if self.task is not t or self.runner is None or self.runner.done():
+            return
+        label = Ledger.label(o)
+        if res is None:
+            o["status"], o["how"] = "done", "line shots (no judge)"
+            txt = f"WALL THING DONE: {label}: every open end has its line shot."
+        else:
+            ok, d = res
+            seen = (f" The judge also saw: {d['item_seen']}: verify it now (a candidate), it may be the item."
+                    if d.get("item_seen") else "")
+            if ok:
+                o["status"], o["how"] = "done", str(d.get("reason", ""))[:200]
+                txt = f"WALL THING DONE: {label}: the photo judge confirms: {d.get('reason', '')}{seen}"
+            else:
+                o["judged"] += 1
+                if o["judged"] >= JUDGE_MAX_ROUNDS:
+                    o["status"] = "unfinished"
+                    txt = (f"WALL THING LEFT UNFINISHED: {label}: after {o['judged']} looks the photo judge still "
+                           f"says: {d.get('reason', '')} It no longer holds the dog; name it as unchecked in the "
+                           f"report.{seen}")
+                else:
+                    o["status"] = "pending"
+                    o["need"] = str(d.get("look_from") or d.get("reason") or "")[:240]
+                    stopped = await self._stop_if_leaving(t, o["x"], o["y"])
+                    txt = (f"PHOTO JUDGE: {label} is NOT clear yet: {d.get('reason', '')} Missing view: "
+                           f"{d.get('look_from') or 'see the reason'}. Take that photo now (a new close photo of it "
+                           f"restarts the judge).{seen}{stopped}")
+        t.notes.append([{"type": "text", "text": txt}])
+        log.info("%s", txt[:300])
+        t.wake.set()
 
     async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
                             y: float | None = None, note: str = "", frame: int | None = None):
@@ -2275,57 +2404,65 @@ class Agent:
         x, y = round(float(x), 2), round(float(y), 2)
         partial = False
         judged = None
-        if status == "searched" and kind == "object" and t.profile == "search" and not self.plan_only():
-            t.__dict__["_judge_occ"] = await self._wall_occ()
-            geo = self._line_check(t, name, x, y, t.__dict__["_judge_occ"])
-            judged = await self._judge_searched(t, name, x, y, str(note), None if geo in (None, "free") else
-                                                geo.split(" Line up:")[0])
-        if judged is not None:
-            ok, d = judged
-            if ok:
-                note = (str(note) + f" [judge: {d.get('reason', '')}]")[:300]
+        search = self._searching(t)
+        wobj = None
+        if kind == "object" and search:
+            await self._wall_scan(t, "note")
+            wobj = t.walls.match(x, y, 1.0)
+            if wobj is not None and not wobj["name"]:
+                wobj["name"] = name
+        claim = status in ("searched", "blocked") and kind == "object" and search
+
+        def keep_seen():
+            if old is None:  # keep it on the list as still to do
+                t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
+                                   "note": str(note)[:200], "frame": frame,
+                                   "min": round((time.time() - t.t0) / 60.0, 1)})
+        if claim and wobj is not None and wobj["status"] in ("pending", "judging", "unfinished"):
+            # a thing at a wall: the judge weighs the claim against the photos; without a judge the line shots decide
+            judged = await self._wall_judge(t, wobj, f"{status}: {note}")
+            if judged is None and status == "searched" and Ledger.missing(wobj):
+                judged = (False, {"reason": "not every open end has a photo down the wall line.", "look_from": ""})
+            if judged is None or judged[0]:
+                wobj["status"] = "blocked" if status == "blocked" else "done"
+                wobj["how"] = str((judged[1] if judged else {}).get("reason", "") or "agent's claim, no judge")[:200]
             else:
-                if old is None:
-                    t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
-                                       "note": str(note)[:200], "frame": frame,
-                                       "min": round((time.time() - t.t0) / 60.0, 1)})
-                lu = self._line_up(t, x, y, t.__dict__.get("_judge_occ"))
-                spots = ("; line-up spots: " + ", ".join(
-                    f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) "
-                    f"face(yaw_deg={e['face_yaw_deg']})" for e in lu)) if lu else ""
+                d = judged[1]
+                wobj["judged"] += 1
+                keep_seen()
                 seen_item = f" It also says: {d['item_seen']}." if d.get("item_seen") else ""
-                if t.route or t.drive is not None:
-                    p = self.pose()
-                    if p and math.hypot(p["x"] - x, p["y"] - y) <= 2 * LEAVE_R:
-                        self._route_clear(t)
-                        await self._drop_drive(t)
-                        t.goal_active = True
-                        await self._stop_goal()
-                        seen_item += " Your drive was stopped."
+                if wobj["judged"] >= JUDGE_MAX_ROUNDS + 1:
+                    wobj["status"] = "unfinished"
+                    return (f"NOT {status}: the photo judge, {wobj['judged']} times now: {d.get('reason', '')} "
+                            f"'{name}' stays unfinished; it no longer holds the dog, but name it as unchecked in "
+                            f"the report.{seen_item}"), True
+                wobj["status"] = "pending"
+                wobj["need"] = str(d.get("look_from") or d.get("reason") or "")[:240]
+                lu = self._lineups(wobj)
+                stopped = await self._stop_if_leaving(t, x, y)
+                return (f"NOT {status} yet: the photo judge looked at your photos of '{name}': "
+                        f"{d.get('reason', '')} Missing view: {d.get('look_from') or 'see the reason'}"
+                        f"{'; line-up: ' + lu if lu else ''}.{seen_item}{stopped} Take that photo now (lens against "
+                        "the wall, looking along it, ultrawide), then claim again. If that view truly cannot be "
+                        "taken, say exactly why in the note: the judge weighs it against the photos."), True
+        elif status == "searched" and kind == "object" and search:
+            judged = await self._judge_searched(t, name, x, y, str(note))
+            if judged is not None and not judged[0]:
+                d = judged[1]
+                keep_seen()
+                seen_item = f" It also says: {d['item_seen']}." if d.get("item_seen") else ""
+                stopped = await self._stop_if_leaving(t, x, y)
                 return (f"NOT searched yet: the photo judge looked at your photos of '{name}': "
-                        f"{d.get('reason', '')} Missing view: {d.get('look_from') or 'see reason'}{spots}.{seen_item} "
-                        "Take that photo now (line up parallel to the wall, nudge in, shimmy toward it, ultrawide), "
-                        "then map_note searched again. If that view truly cannot be taken, say exactly why in the "
-                        "note: the judge weighs it against the photos."), True
-        if status == "searched" and judged is None:
+                        f"{d.get('reason', '')} Missing view: {d.get('look_from') or 'see the reason'}."
+                        f"{seen_item}{stopped} Take that photo now, then map_note searched again."), True
+        if judged is not None and judged[0]:
+            note = (str(note) + f" [judge: {judged[1].get('reason', '')}]")[:300]
+        if status == "searched" and judged is None and wobj is None:
             why = await self._searched_check(t, name, kind, x, y)
             if why:
                 k = t.gate[name.lower()] = t.gate.get(name.lower(), 0) + 1
-                at_wall = "DOWN THE WALL LINE" in why  # no partial pass for these: line shots, or blocked
-                if at_wall and t.profile == "search" and not self.plan_only() and (t.route or t.drive is not None):
-                    # 12-18: it marked the bins after driving off and the drive went on; stop it here
-                    p = self.pose()
-                    if p and math.hypot(p["x"] - x, p["y"] - y) <= 2 * LEAVE_R:
-                        self._route_clear(t)
-                        await self._drop_drive(t)
-                        t.goal_active = True
-                        await self._stop_goal()
-                        why += " (Your drive was stopped: go back and get those photos first.)"
-                if k <= GATE_MAX or at_wall:
-                    if old is None:  # keep it on the list as still to do
-                        t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
-                                           "note": str(note)[:200], "frame": frame,
-                                           "min": round((time.time() - t.t0) / 60.0, 1)})
+                if k <= GATE_MAX:
+                    keep_seen()
                     return why, True
                 partial = True
         rec = {"name": name, "kind": kind, "status": status, "x": x, "y": y, "note": str(note)[:200],
@@ -2337,14 +2474,12 @@ class Agent:
         else:
             t.notebook.append(rec)
         out = {"saved": rec, "notebook_size": len(t.notebook)}
-        if status == "searched" and judged is not None and judged[1].get("item_seen"):
+        if judged is not None and judged[0] and judged[1].get("item_seen"):
             out["judge_saw"] = (f"{judged[1]['item_seen']}: go and verify it (a candidate), it may be the item")
-        if kind == "object" and status in ("seen", "candidate"):
-            lu = self._line_up(t, x, y, await self._wall_occ())
-            if lu:
-                out["at_a_wall"] = ("the gap behind it needs a photo down the wall line from each open end "
-                                    "before it can be 'searched'")
-                out["line_up_missing"] = lu
+        if wobj is not None and wobj["status"] == "pending" and status in ("seen", "candidate"):
+            out["at_a_wall"] = ("the harness lists it as standing at a wall: the strip behind it needs a photo "
+                                "down the wall line from each open end")
+            out["line_up_missing"] = Ledger.line_up(wobj)
         todo = self._todo(t)
         if todo:
             out["objects_not_searched"] = [n["name"] for n in todo][:8]
@@ -2357,42 +2492,41 @@ class Agent:
                        and n["status"] in ("seen", "candidate")),
                       key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
 
-    async def _wall_occ(self):
-        try:
-            cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
-            return await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
-        except Exception:
-            log.exception("wall map")
-            return None
-
-    def _line_up(self, t: Task, x: float, y: float, occ) -> list[dict] | None:
-        """The line shots still missing for a thing at a wall (None: not at a wall)."""
-        open_ = [e for e in self._line_ends(x, y, occ) if not e["closed"]]
-        if not open_:
-            return None
-        return [{"from_end": e["end"], "go_to": list(e["spot"]), "face_yaw_deg": e["yaw"]}
-                for e in open_ if not any(self._line_shot(s, x, y, e) for s in t.shots)]
+    def _wall_rows(self, t: Task, k: int = 8) -> list:
+        """The ledger's open items for the agent, nearest first."""
+        p = self.pose()
+        rows = []
+        for o in t.walls.pending(p["x"], p["y"])[:k]:
+            row = {"name": Ledger.label(o), "at": [o["x"], o["y"]],
+                   "dist_m": round(math.hypot(o["x"] - p["x"], o["y"] - p["y"]), 1),
+                   "started": o["engaged"] is not None, "line_up_missing": Ledger.line_up(o)}
+            if o["need"]:
+                row["judge_asks"] = o["need"]
+            rows.append(row)
+        return rows
 
     async def tool_map_notes(self, t: Task):
         p = self.pose()
         rows = sorted(t.notebook, key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
-        occ = await self._wall_occ() if any(n["status"] in ("seen", "candidate") for n in rows) else None
         for n in rows:
             n["dist_m"] = round(math.hypot(n["x"] - p["x"], n["y"] - p["y"]), 1)
             if n.get("kind", "object") == "object":
                 vs = [v for v in self._views(t, n["x"], n["y"]) if v["d"] <= VIEW_NEAR_M]
                 n["close_views_from"] = sorted({self._side(v["from_deg"]) for v in vs})
-                n.pop("line_up_missing", None)
-                if n["status"] in ("seen", "candidate"):
-                    lu = self._line_up(t, n["x"], n["y"], occ)
-                    if lu is not None:
-                        n["line_up_missing"] = lu  # at a wall: stand here, face this way, nudge in, photo
         by = {}
         for n in rows:
             by.setdefault(n["status"], []).append(n["name"])
-        return json.dumps({"elapsed_min": round((time.time() - t.t0) / 60.0, 1), "limit_min": t.limit_min,
-                           "by_status": by, "next_close_looks": [n["name"] for n in self._todo(t)][:10],
-                           "unexplored_openings": await self._unexplored(), "notes": rows})
+        out = {"elapsed_min": round((time.time() - t.t0) / 60.0, 1), "limit_min": t.limit_min,
+               "by_status": by, "next_close_looks": [n["name"] for n in self._todo(t)][:10],
+               "unexplored_openings": await self._unexplored(), "notes": rows}
+        if self._searching(t) and not t.walls_off:
+            await self._wall_scan(t, "notes")
+            out["things_at_walls"] = {
+                "counts": t.walls.counts(), "to_do": self._wall_rows(t),
+                "read": "kept by the harness from the LiDAR, not from your notes: every thing it has seen standing "
+                        "at a wall near the dog's path. to_do = no photo down the wall line yet from the ends "
+                        "listed (lens against the wall at go_to, facing face_yaw_deg). The list grows as you move."}
+        return json.dumps(out)
 
     # ---- stored frames by place (12-17: "scrub through frames at different spots") ---------------------
     async def tool_frames_at(self, t: Task, near: dict | None = None, n: int = 6, camera: str = "rider-back"):
@@ -2842,17 +2976,21 @@ class Agent:
         todo = self._todo(t)
         left = None if not t.limit_min else t.limit_min * 60.0 - (time.time() - t.t0)
         missing = not t.tagged or re.search(r"not found|n't find|could not find|couldn't find|missing|no sign of", text, re.I)
-        if missing and t.profile == "search" and not self.plan_only() and (left is None or left > LEAVE_LAST_S):
-            walls = await self._wall_todo(t)
-            if walls:  # every time, not once: an item still missing is most likely in one of these gaps
-                n, lu = walls[0]
-                return (f"not reported yet: {len(walls)} object(s) at a wall still lack their down-the-line photos "
-                        f"({', '.join(w[0]['name'] for w in walls[:6])}) and {left / 60.0 if left else 0:.1f} min are "
-                        f"left. Nearest: '{n['name']}': " + ", ".join(
-                            f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) "
-                            f"face(yaw_deg={e['face_yaw_deg']})" for e in lu)
-                        + ". Line up parallel to the wall there, nudge in, shimmy toward the wall, ultrawide photo. "
-                          "Or map_note it blocked with the reason."), True
+        want = _items_wanted(t.text)
+        if want:  # "find these two items": an item is missing until that many are tagged, whatever the wording
+            missing = len({str(n).lower() for n in t.tagged}) < want
+        if missing and self._searching(t) and not t.walls_off and (left is None or left > LEAVE_LAST_S):
+            p = self.pose()
+            pend = t.walls.pending(p["x"], p["y"]) + [o for o in t.walls.objs if o["status"] == "unfinished"]
+            if pend:  # every time, not once: an item still missing is most likely behind one of these
+                o = pend[0]
+                lu = self._lineups(o)
+                return (f"not reported yet: an item is still missing and {len(pend)} thing(s) at a wall have no "
+                        f"photo down the wall line from every open end ({', '.join(Ledger.label(q) for q in pend[:6])})"
+                        + (f"; {left / 60.0:.1f} min are left" if left is not None else "")
+                        + f". Nearest: {Ledger.label(o)}" + (f": {lu}" if lu else (f": {o['need']}" if o["need"] else ""))
+                        + ". Lens against the wall, looking along it, ultrawide; or map_note it blocked with the "
+                          "reason and the photo judge decides. map_notes lists them all."), True
         if todo and missing and (left is None or left > 90) and not t.__dict__.get("_todo_nag") and not self.plan_only():
             t.__dict__["_todo_nag"] = True  # once: 12-17 runs reported "not found" with the bins never looked behind
             return (f"not reported yet: {len(todo)} object(s) in your notebook still have no close look from two "
@@ -3115,14 +3253,17 @@ class Agent:
                    {"id": "rider", "name": "rider phone"})
         fid, view = await self._ext_shown(t, full, cam, src="rider_photo")
         info = {"frame_id": fid, "camera": cam.get("id"), "lens": d.get("lens"), "w": d.get("w"), "h": d.get("h")}
+        wall = ""
         if pos == "back":
             self._shot(t, fid, d.get("lens"))
             if d.get("lens") in RIDER_HFOV:  # locate works on it: bearing from the lens model, range from the LiDAR
                 t.frames[fid].update(pose=self.pose(), rider_lens=d.get("lens"))
+            wall = await self._wall_photo(t, fid, d.get("lens"))
         if d.get("depth_m") is not None:
             info["depth_center_m"] = d["depth_m"]
         return [img_block(view), {"type": "text", "text": self._frame_note(t, fid) + " rider phone 4K still "
-                                  + json.dumps(info) + " (camera_zoom crops the full resolution)"}]
+                                  + json.dumps(info) + " (camera_zoom crops the full resolution)"
+                                  + (" " + wall if wall else "")}]
 
     async def tool_rider_stream(self, t: Task, resolution: str, lens: str | None = None):
         body = {"resolution": resolution}
@@ -3409,6 +3550,18 @@ GET_CLOSE = ("The planner stays ~1 m off obstacles and will not drive into a gap
              "along the wall straight at the object, object centered), then close in with short forward nudges "
              "(left_m only to re-centre), a rider_photo after each; the LiDAR brake stops the dog safely. Don't just "
              "take the photo from here and leave.")
+
+
+_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+
+
+def _items_wanted(text: str) -> int | None:
+    """How many items the task names ("find these two items ..."), None when it does not say."""
+    m = re.search(r"\b(one|two|three|four|five|six|\d+)\s+(?:items|things|objects|tools)\b", str(text or ""), re.I)
+    if not m:
+        return None
+    w = m.group(1).lower()
+    return _NUM.get(w) or (int(w) if w.isdigit() else None)
 
 
 def _cost(u: dict, model: str | None = None) -> float:
