@@ -568,12 +568,17 @@ PHASE 2 - SHORTLIST (a minute): map_notes. Put the close looks in one loop, near
 objects standing at walls and in corners, then the rest.
 
 PHASE 3 - CLOSE LOOKS, one object after another:
-- A thing standing at a wall or fence: look down the gap from BOTH ENDS. set_tight(true). go_to gets you to about \
-1 m (the planner parks goals ~1 m off obstacles): the last metre is yours. Stand close to the wall (0.3-0.5 m off \
-it), about 1 m before the object, facing along the wall, so the lens looks down the strip between the wall and \
-the object. nudge forward 0.2-0.3 m at a time until the object is right beside the lens; small left_m steps keep \
-the gap centred. rider_photo there (lens ultrawide when you are that close), then tilt(15), rider_photo, tilt(0). \
-Then go round and do the same from the far end, looking back.
+- A thing standing at a wall or fence (bin, barrel, can, bush, tree, pot, AC unit), or in a corner: the gap \
+between it and the wall is where items hide, and a photo from in front of it never shows that gap, however \
+close. You see it only by lining up PARALLEL to the wall and looking DOWN THE LINE. map_note and map_notes give \
+each such object its line_up_missing list: for each open end, a spot (about 0.35 m off the wall, 1 m out along \
+it) and the heading that looks back along the wall at the object. For each one: set_tight(true), go_to the \
+spot, face(yaw_deg=<that heading>) so the dog is parallel to the wall, nudge forward 0.2-0.3 m at a time until \
+the brake stops you or the object is right beside the lens, then shimmy sideways toward the wall in 0.1 m \
+nudges (left_m, negative = right) as far as it lets you, so the lens looks straight into the gap: rider_photo(lens \
+ultrawide), tilt(15) + rider_photo, tilt(0). Look at the photo, then do the next open end. In a corner the \
+open ends are along each of the two walls. Do this for every object at a wall while you are in that part of the \
+yard, so you never have to come back.
 - A thing in open ground: close photos from two opposite sides, one of them nose-down at its base; pose(lie_down) \
 to look under furniture.
 - Trust the LiDAR brake: it stops the dog short of walls and objects, so closing in to ~0.3 m is expected and \
@@ -586,8 +591,9 @@ bin's edge brought the ground behind its wheel into view, and the item was there
 from 1-1.5 m out had shown nothing.
 - Look at each photo before you move: camera_zoom the still across the ground, strip by strip. You are looking \
 for a handle (wood, red, black, yellow), a metal shaft or head, a straight edge among the stones.
-- map_note the object searched when both sides are done. The harness checks the photos you took around it and \
-refuses while a side is missing (it names the side). An object you cannot get round: blocked, with the reason \
+- map_note the object searched when its views are done. The harness checks the photos you took: for a thing at a \
+wall, a down-the-line photo from every open end (lens close to the wall, facing along it); for a thing in the \
+open, close photos from two sides. It refuses while one is missing and says where to stand and which way to face. An object you cannot get round: blocked, with the reason \
 (gap_check numbers).
 - A candidate, here or during the survey: go to about 1 m, get the whole thing in view (from a second side if \
 part of it is hidden), take a nose-down photo, and compare it with the description (colour, material, handle, \

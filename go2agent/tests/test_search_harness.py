@@ -155,3 +155,37 @@ def test_profiles():
     assert "PHASE 1 - SURVEY" in system and "WATCH DISPATCH" not in system and "memory_search" not in system
     full, all_tools = PROFILES[""]
     assert "PHASE 1 - SURVEY" in full and "6. WATCH DISPATCH" in full and len(all_tools) == len(TOOL_NAMES) == 39
+
+
+def test_thing_at_a_wall_needs_line_shots_from_each_open_end():
+    """12-18: a bin at a wall was passed on two front photos 100 deg apart; the gap behind it was never seen."""
+    import math
+    import numpy as np
+    from go2agent import locate
+    from go2agent.agent import Agent
+    res = 0.05
+    occ = np.zeros((120, 200), bool)  # 10 m x 6 m, origin (0, 0)
+    occ[100, :] = True  # wall along y = 5.0 (row 100), running east-west
+    o = locate.Occ(occ, res, 0.0, 0.0)
+    bx, by = 5.0, 4.5  # a bin 0.5 m off the wall
+    occ[86:95, 96:105] = True  # the bin itself
+    walls = locate.walls_near(o, bx, by)
+    assert len(walls) == 1 and abs(walls[0]["ny"]) > 0.95 and abs(walls[0]["off"] - 0.5) < 0.1
+
+    class T:
+        shots = []
+    t = T()
+    a = Agent.__new__(Agent)
+    front = [{"x": bx + 0.9 * math.cos(r), "y": by - 0.9 * abs(math.sin(r)), "yaw": math.atan2(0.9 * abs(math.sin(r)), -0.9 * math.cos(r)),
+              "fid": 1, "tilt": 0, "lens": "ultrawide"} for r in (math.radians(-20), math.radians(200))]
+    t.shots = front
+    why = a._line_check(t, "bin", bx, by, o)
+    assert why not in (None, "free") and "DOWN THE WALL LINE" in why and "2 of 2" in why
+    # lens 0.3 m off the wall, 0.8 m out along it, facing back along the wall: one from each end
+    t.shots = front + [{"x": bx + 0.8, "y": 4.7, "yaw": math.pi, "fid": 2, "tilt": 0, "lens": "ultrawide"}]
+    why = a._line_check(t, "bin", bx, by, o)
+    assert why and "1 of 2" in why
+    t.shots.append({"x": bx - 0.8, "y": 4.7, "yaw": 0.0, "fid": 3, "tilt": 0, "lens": "ultrawide"})
+    assert a._line_check(t, "bin", bx, by, o) is None
+    # a thing in the open is left to the two-sides rule
+    assert a._line_check(t, "pot", 5.0, 2.0, o) == "free"

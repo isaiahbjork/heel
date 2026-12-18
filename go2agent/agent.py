@@ -76,6 +76,12 @@ VIEW_NEAR_M = 1.3  # a close view: the lens within this of the object's noted po
 VIEW_FAR_M = 2.5
 VIEW_APART_DEG = 100.0  # two close views this far round the object = two sides (the two ends of a thing at a wall)
 GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
+# 12-18: a thing at a wall (bin, barrel, bush, tree) is "searched" only with a photo down the wall line from each
+# open end: lens within LINE_PERP_MAX of the wall, facing back along it (the black can in the gate corner was
+# passed on two front photos 100 deg apart; the gap behind it was never in any photo).
+LINE_OFF_M = 0.35  # where to put the lens: this far off the wall
+LINE_BACK_M = 1.0  # and this far out along the wall from the thing
+LINE_PERP_MAX = 0.8  # a line shot: lens no further off the wall than this
 WAIT_MAX_S = 120.0
 EXPLORE_UNSEEN = os.environ.get("GO2AGENT_EXPLORE_UNSEEN", "1") != "0"  # drive into never-seen floor without pausing
 STALL_S = float(os.environ.get("GO2AGENT_STALL_S", "10"))  # wait() returns early when a drive makes no progress
@@ -2012,6 +2018,10 @@ class Agent:
                 return None
             return (f"NOT searched yet: none of your photos (rider_photo / camera_frames) looked at ({x}, {y}) from "
                     f"within {VIEW_FAR_M} m. Go there and photograph the ground, then mark it.")
+        occ = await self._wall_occ()
+        line = self._line_check(t, name, x, y, occ)
+        if line != "free":
+            return line  # None (done) or what is missing; a thing at a wall is judged by its line shots only
         close = sorted((v for v in vs if v["d"] <= VIEW_NEAR_M), key=lambda v: v["d"])
 
         def apart(a, b):
@@ -2026,12 +2036,6 @@ class Agent:
         else:
             sides = sorted({self._side(v["from_deg"]) for v in close})
             have = f"your close photos are all from one side (from the {' / '.join(sides)}, nearest {close[0]['d']} m)"
-            occ = None
-            try:
-                cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
-                occ = await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
-            except Exception:
-                log.exception("searched check: map")
             cand = []
             for d_deg in (180, 110, -110):
                 a = math.radians(close[0]["from_deg"] + d_deg)
@@ -2048,6 +2052,64 @@ class Agent:
                 "right beside the lens, rider_photo (lens ultrawide when that close), tilt(15) + rider_photo, "
                 "tilt(0); then the same from the far end." + spots + " Until then keep it 'seen'. If no other side "
                 "can be reached, mark it blocked and say why.")
+
+    def _line_ends(self, x: float, y: float, occ) -> list[dict]:
+        """For a thing at a wall: each open end of each wall it stands at, with the spot to shoot down the line from
+        (lens LINE_OFF_M off the wall, LINE_BACK_M along it from the thing) and the heading that looks back along the
+        wall at it. An end is closed when the map shows something in the way along the wall (a corner, a gate post)."""
+        ends = []
+        walls = locate.walls_near(occ, x, y)
+
+        def behind_other(w, px, py):  # the spot is past (or in) another wall of a corner
+            return any(o is not w and (px - o["cx"]) * o["nx"] + (py - o["cy"]) * o["ny"] < 0.3 for o in walls)
+        for w in walls:
+            ux, uy, nx, ny, off = w["ux"], w["uy"], w["nx"], w["ny"], w["off"]
+            # a point on the lens line: LINE_OFF_M off the wall, level with the thing
+            bx, by = x - nx * (off - LINE_OFF_M), y - ny * (off - LINE_OFF_M)
+            for s in (1, -1):
+                ex, ey = s * ux, s * uy
+                closed = occ is not None and any(occ.at(bx + ex * r, by + ey * r) for r in (0.7, 0.9, 1.1, 1.3))
+                sx, sy = bx + ex * LINE_BACK_M, by + ey * LINE_BACK_M
+                closed = closed or behind_other(w, sx, sy) or behind_other(w, bx + ex * 0.6, by + ey * 0.6)
+                ends.append({"wall": w, "e": (ex, ey), "spot": (round(sx, 1), round(sy, 1)),
+                             "yaw": round(math.degrees(math.atan2(-ey, -ex))), "closed": closed,
+                             "end": self._side(math.degrees(math.atan2(ey, ex)))})
+        return ends
+
+    def _line_shot(self, s: dict, x: float, y: float, end: dict) -> bool:
+        """Was photo s taken down the wall line from this end: lens close to the wall, out along it, facing back
+        along the wall at the thing?"""
+        w = end["wall"]
+        ex, ey = end["e"]
+        perp = (s["x"] - w["cx"]) * w["nx"] + (s["y"] - w["cy"]) * w["ny"]
+        along = (s["x"] - x) * ex + (s["y"] - y) * ey
+        facing = math.cos(s["yaw"]) * -ex + math.sin(s["yaw"]) * -ey
+        return 0.0 < perp <= LINE_PERP_MAX and 0.2 <= along <= 2.5 and facing >= math.cos(math.radians(30))
+
+    def _line_check(self, t: Task, name: str, x: float, y: float, occ):
+        """'free' = not at a wall (the two-sides rule applies); None = every open end has its line shot; else the
+        refusal naming the missing end, where to stand and which way to face."""
+        ends = self._line_ends(x, y, occ)
+        open_ = [e for e in ends if not e["closed"]]
+        if not open_:
+            return "free"
+        missing = [e for e in open_ if not any(self._line_shot(s, x, y, e) for s in t.shots)]
+        if not missing:
+            return None
+        done = [e["end"] for e in open_ if e not in missing]
+        m = missing[0]
+        walls = len({id(e["wall"]) for e in ends})
+        return (f"NOT searched yet: '{name}' stands {m['wall']['off']} m off a wall"
+                f"{' (in a corner)' if walls > 1 else ''}. The gap between it and the wall is only seen by "
+                f"looking DOWN THE WALL LINE from each open end; front photos do not show it, however close. "
+                f"{'Done: from the ' + ' / '.join(done) + ' end. ' if done else ''}"
+                f"Missing: the {m['end']} end ({len(missing)} of {len(open_)} open ends missing). Line up: "
+                f"go_to({m['spot'][0]}, {m['spot'][1]}) (about {LINE_OFF_M} m off the wall, {LINE_BACK_M} m out "
+                f"along it), face(yaw_deg={m['yaw']}) so the dog is parallel to the wall and looking along it at "
+                f"the object, set_tight(true), nudge forward in 0.2-0.3 m steps until the brake stops you, then "
+                f"nudge sideways toward the wall in 0.1 m steps (the LiDAR brake protects it) so the lens looks "
+                f"straight into the gap; rider_photo(lens=ultrawide), tilt(15) + rider_photo, tilt(0). Look at "
+                f"the photo before you move on. Until every open end is done keep it 'seen'.")
 
     async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
                             y: float | None = None, note: str = "", frame: int | None = None):
@@ -2089,6 +2151,12 @@ class Agent:
         else:
             t.notebook.append(rec)
         out = {"saved": rec, "notebook_size": len(t.notebook)}
+        if kind == "object" and status in ("seen", "candidate"):
+            lu = self._line_up(t, x, y, await self._wall_occ())
+            if lu:
+                out["at_a_wall"] = ("the gap behind it needs a photo down the wall line from each open end "
+                                    "before it can be 'searched'")
+                out["line_up_missing"] = lu
         todo = self._todo(t)
         if todo:
             out["objects_not_searched"] = [n["name"] for n in todo][:8]
@@ -2101,14 +2169,36 @@ class Agent:
                        and n["status"] in ("seen", "candidate")),
                       key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
 
+    async def _wall_occ(self):
+        try:
+            cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+            return await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
+        except Exception:
+            log.exception("wall map")
+            return None
+
+    def _line_up(self, t: Task, x: float, y: float, occ) -> list[dict] | None:
+        """The line shots still missing for a thing at a wall (None: not at a wall)."""
+        open_ = [e for e in self._line_ends(x, y, occ) if not e["closed"]]
+        if not open_:
+            return None
+        return [{"from_end": e["end"], "go_to": list(e["spot"]), "face_yaw_deg": e["yaw"]}
+                for e in open_ if not any(self._line_shot(s, x, y, e) for s in t.shots)]
+
     async def tool_map_notes(self, t: Task):
         p = self.pose()
         rows = sorted(t.notebook, key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
+        occ = await self._wall_occ() if any(n["status"] in ("seen", "candidate") for n in rows) else None
         for n in rows:
             n["dist_m"] = round(math.hypot(n["x"] - p["x"], n["y"] - p["y"]), 1)
             if n.get("kind", "object") == "object":
                 vs = [v for v in self._views(t, n["x"], n["y"]) if v["d"] <= VIEW_NEAR_M]
                 n["close_views_from"] = sorted({self._side(v["from_deg"]) for v in vs})
+                n.pop("line_up_missing", None)
+                if n["status"] in ("seen", "candidate"):
+                    lu = self._line_up(t, n["x"], n["y"], occ)
+                    if lu is not None:
+                        n["line_up_missing"] = lu  # at a wall: stand here, face this way, nudge in, photo
         by = {}
         for n in rows:
             by.setdefault(n["status"], []).append(n["name"])

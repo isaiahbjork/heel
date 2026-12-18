@@ -102,6 +102,67 @@ def occupancy(cloud: dict | None, grid: dict | None = None, h_lo: float | None =
     return Occ(occ, RES, ox, oy)
 
 
+def walls_near(occ: Occ | None, x: float, y: float, r_in: float = 0.45, r_out: float = 1.8,
+               max_off: float = 1.1) -> list[dict]:
+    """Straight walls / fences next to an object at (x, y), from the occupancy grid: up to two lines (a corner).
+    Each: {"ux","uy"} unit vector along the wall, {"nx","ny"} unit normal pointing from the wall to the object,
+    "off" = the object's distance from the wall line. Cells within r_in of the object are the object itself.
+    Found by RANSAC on the occupied cells in the ring r_in..r_out; a line needs >= 14 cells over >= 0.9 m."""
+    if occ is None:
+        return []
+    res = occ.res
+    i0, i1 = int((x - r_out - occ.ox) / res), int((x + r_out - occ.ox) / res) + 1
+    j0, j1 = int((y - r_out - occ.oy) / res), int((y + r_out - occ.oy) / res) + 1
+    i0, j0 = max(i0, 0), max(j0, 0)
+    sub = occ.occ[j0:j1, i0:i1]
+    jj, ii = np.nonzero(sub)
+    if not len(ii):
+        return []
+    px = occ.ox + (ii + i0 + 0.5) * res
+    py = occ.oy + (jj + j0 + 0.5) * res
+    d = np.hypot(px - x, py - y)
+    keep = (d >= r_in) & (d <= r_out)
+    pts = np.stack([px[keep], py[keep]], 1)
+    out: list[dict] = []
+    rng = np.random.default_rng(0)
+    for _ in range(2):
+        if len(pts) < 14:
+            break
+        best, best_in = None, None
+        for _k in range(150):
+            a, b = pts[rng.integers(len(pts))], pts[rng.integers(len(pts))]
+            v = b - a
+            nv = float(np.hypot(*v))
+            if nv < 0.3:
+                continue
+            u = v / nv
+            n = np.array([-u[1], u[0]])
+            inl = np.abs((pts - a) @ n) <= 0.07
+            if best_in is None or inl.sum() > best_in.sum():
+                best, best_in = (a, u, n), inl
+        if best is None or best_in.sum() < 14:
+            break
+        a, u, n = best
+        q = pts[best_in]
+        # refit through the inliers
+        c = q.mean(0)
+        w, vecs = np.linalg.eigh(np.cov((q - c).T))
+        u = vecs[:, 1] / np.linalg.norm(vecs[:, 1])
+        n = np.array([-u[1], u[0]])
+        along = (q - c) @ u
+        if along.max() - along.min() < 0.9:
+            pts = pts[~best_in]
+            continue
+        off = float((np.array([x, y]) - c) @ n)
+        if off < 0:
+            n, off = -n, -off
+        if off <= max_off and not any(abs(float(u @ np.array([o["ux"], o["uy"]]))) > 0.8 for o in out):
+            out.append({"ux": float(u[0]), "uy": float(u[1]), "nx": float(n[0]), "ny": float(n[1]),
+                        "off": round(off, 2), "cx": float(c[0]), "cy": float(c[1])})
+        pts = pts[~best_in]
+    return out
+
+
 def bearing(u: float, W: int, hfov: float | None = None) -> float:
     """Radians, + = left of the optical axis (pixel u from the left edge). hfov (radians): another lens than the dog's."""
     fx = (W / 2) / math.tan((hfov or HFOV) / 2)
