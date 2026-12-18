@@ -86,6 +86,8 @@ GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
 # in a ledger (ledger.py); each needs a photo down the wall line from every open end. Nothing hangs on the agent's
 # notes: in the 09:15 run it stopped writing them ("noting objects at walls seems to trigger required line-ups").
 WALL_SCAN_R = 3.5  # things within this of the dog are looked for at every photo, arrival and go_to
+WALL_LEASH = False  # 12-18 14:30 run: the yard had 43 listed things (bushes, clutter, drift duplicates) and the
+# go_to leash held the dog at junk (Isaiah: "makes it worse"). The list, the line-shot feedback and the judge stay.
 HOLD_MAX_REFUSALS = 3  # the hold on a started thing is released (as unfinished) after this many refused go_to's ...
 HOLD_MAX_S = 90.0  # ... and this long on it: a junk find can cost time, never the run
 JUDGE_MAX_ROUNDS = 3  # judge refusals per thing before it is released as unfinished
@@ -1333,7 +1335,7 @@ class Agent:
         the time. Backing up for room and going round to its other end stay possible; short hops away do not add
         up (the goal must not be further from it than the dog is now). pts: the goal and every route waypoint.
         Never a deadlock: after HOLD_MAX_REFUSALS refusals and HOLD_MAX_S on it, it is released as unfinished."""
-        if not self._searching(t) or t.walls_off:
+        if not WALL_LEASH or not self._searching(t) or t.walls_off:
             return None
         left = self._left_s(t)
         if left is not None and left < LEAVE_LAST_S:
@@ -2342,7 +2344,7 @@ class Agent:
         p = self.pose()
         t.walls.on_stop(p["x"], p["y"], time.time())
         near = [o for o in t.walls.pending(p["x"], p["y"])
-                if math.hypot(o["x"] - p["x"], o["y"] - p["y"]) <= WALL_SCAN_R][:3]
+                if math.hypot(o["x"] - p["x"], o["y"] - p["y"]) <= WALL_SCAN_R][:2]
         ids = tuple(o["id"] for o in near)
         if not near or (ids == t.walls_told[0] and time.time() - t.walls_told[1] < 25.0):
             return
@@ -2353,8 +2355,8 @@ class Agent:
                "and its wall is where items hide; it shows only in a photo taken with the lens against the wall, "
                "looking along it, from each open end. Do them now, nearest first: go_to the spot, face that "
                "heading, set_tight(true), nudge(left_m=+-1.0) sideways to the wall until the brake stops you, "
-               "nudge forward until the object is 0.5-1 m ahead, rider_photo(lens=ultrawide). Once you take a "
-               "photo of one, the dog cannot leave it until its ends are done or the judge accepts your reason.")
+               "nudge forward until the object is 0.5-1 m ahead, rider_photo(lens=ultrawide). The list comes from "
+               "the LiDAR and includes clutter: skip what is clearly nothing (a pipe, a hose, a stone).")
         t.notes.append([{"type": "text", "text": txt}])
         log.info("%s", txt[:300])
         t.wake.set()
@@ -3105,7 +3107,7 @@ class Agent:
         want = _items_wanted(t.text)
         if want:  # "find these two items": an item is missing until that many are tagged, whatever the wording
             missing = len({str(n).lower() for n in t.tagged}) < want
-        if missing and self._searching(t) and not t.walls_off and (left is None or left > LEAVE_LAST_S):
+        if WALL_LEASH and missing and self._searching(t) and not t.walls_off and (left is None or left > LEAVE_LAST_S):
             p = self.pose()
             pend = t.walls.pending(p["x"], p["y"]) + [o for o in t.walls.objs if o["status"] == "unfinished"]
             if pend:  # every time, not once: an item still missing is most likely behind one of these

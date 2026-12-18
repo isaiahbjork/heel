@@ -14,7 +14,7 @@ import math
 
 from . import wallobj
 
-MERGE_M = 0.7  # a find this close to a known object is the same object
+MERGE_M = 1.0  # a find this close to a known object is the same object
 PHOTO_ENGAGE_M = 3.0  # a deliberate photo with the object in view from within this = the dog is working on it
 STOP_ENGAGE_M = 2.0  # so is ending a drive this close to it
 NEAR_M = 4.5

@@ -605,18 +605,15 @@ passed, and an item lying in the open is spotted there.
 opposite sides, one looking down at the base; pose(lie_down) to look under furniture. map_note them searched \
 when done.
 
-The harness keeps the list, not you. It finds the things standing at walls in the LiDAR as the dog moves: \
-map_notes shows them (things_at_walls, with the line-ups still missing), map_image draws them ([WALL todo] and \
-the line-up spots), and a note tells you when the dog arrives next to some. Rules it enforces:
-- Once you photograph one or stop next to it, the dog cannot drive more than 4 m away from it until every open \
-end has its line shot. Backing up for room and going round to its other end are fine.
+The harness keeps a list for you. It finds the things standing at walls in the LiDAR as the dog moves (clutter included: skip what is clearly nothing): \
+map_notes shows them (things_at_walls, with the line-ups still missing), map_image draws them (pink rings \
+and line-up arrows), and a note tells you when the dog arrives next to some. How it helps:
 - When the ends are in, a photo judge (another model that sees your photos) checks that the strip is really \
 visible in them; its verdict arrives as a note. If it says a view is missing, take that photo. If it says it saw \
 something, verify it at once.
 - An end that truly cannot be reached (the thing touches the wall there, something fills the space), or a thing \
 that is not there (a LiDAR ghost, bare wall): take the closest photo you can and map_note(name, status blocked, \
 x, y, the reason). The judge weighs your reason against the photos.
-- You cannot report an item missing while things at walls are left.
 
 Moving without wasting time: several calls in one turn run in order, so send a whole step at once, for example \
 [go_to(spot), wait(20)] and then [face(heading), nudge(left_m=1.0), nudge(forward_m=0.5), \
