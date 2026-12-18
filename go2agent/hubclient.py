@@ -94,7 +94,7 @@ class HubClient:
             key = (t, m.get("id"))
         elif t == "memory_result":
             key = ("memory_result", m.get("id"))
-        elif t in ("agent_frame_result", "clearance_result"):
+        elif t in ("agent_frame_result", "clearance_result", "local_grid_result"):
             key = (t, m.get("req"))
         if key is not None:
             f = self._waiters.pop(key, None)

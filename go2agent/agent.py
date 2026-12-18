@@ -1997,10 +1997,35 @@ class Agent:
                            "re-centre with a small left_m (+ = left) away from the close side, or face square to the "
                            "opening first. Do not repeat the same nudge unchanged.")
         went = math.hypot(*(r.get("moved") or [0, 0])[:2]) >= 0.05 or abs(r.get("turned") or 0.0) >= math.radians(5)
+        skew = self._wall_skew(t) if not r.get("ok") and "brake" in str(r.get("reason") or "") else None
+        if skew:  # 12-18 Fable at the blue bin: 4-15 deg into the house wall, every 1 m nudge stopped after 0.2 m
+            out["next"] = skew
+            return json.dumps(out), True
         if not r.get("ok") and went and "brake" in str(r.get("reason") or ""):
             out["note"] = "moved part of the way, then the brake held it: that is as close as it goes in this direction"
             return json.dumps(out)
         return json.dumps(out), not r.get("ok")
+
+    def _wall_skew(self, t: Task) -> str | None:
+        """Brake stop beside a wall the ledger knows: is the dog angled into it? -> what to do, or None."""
+        p = self.pose()
+        best = None
+        for o in t.walls.objs:
+            for e in o.get("ends") or []:
+                perp = (p["x"] - e["wx"]) * e["nx"] + (p["y"] - e["wy"]) * e["ny"]
+                if not 0.0 < perp < 1.0:
+                    continue  # only a wall the dog is right beside
+                for sgn in (1, -1):  # the wall direction closest to where the dog faces
+                    wy = math.atan2(sgn * e["ey"], sgn * e["ex"])
+                    d = math.degrees(math.remainder(p["yaw"] - wy, math.tau))
+                    if best is None or abs(d) < abs(best[0]):
+                        best = (d, math.degrees(wy), perp)
+        if best is None or abs(best[0]) < 3 or abs(best[0]) > 45:
+            return None
+        d, wy, perp = best
+        return (f"the brake stopped it because the dog is angled {abs(d):.0f} deg into the wall beside it (the wall runs "
+                f"at heading {wy:.0f}; the dog faces {math.degrees(p['yaw']):.0f}, {perp:.2f} m off it). Do not step "
+                f"away from the wall: face(yaw_deg={wy:.0f}) to straighten up parallel to it, then nudge forward again.")
 
     async def tool_clearance(self, t: Task):
         r = await self.hub.request("clearance", "clearance_result", 5.0)
