@@ -249,3 +249,4 @@ def test_no_key(tmp_path):
         finally:
             await r.close()
     asyncio.run(go())
+

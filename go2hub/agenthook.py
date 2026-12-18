@@ -46,8 +46,20 @@ DRAIN_S = 90.0  # POST /agent/drain: refuse new agent tasks this long (a restart
 AGENT_TILT_MAX = math.radians(20)
 NUDGE_MAX_M = 0.4  # agent_nudge: small moves without a DimOS goal (e.g. "back up 0.3 m, then turn")
 NUDGE_MAX_YAW = math.radians(90)
-NUDGE_V = 0.2  # m/s, both axes
-NUDGE_STALL_S = 1.5  # no progress this long (the brake stopped it) = done, not ok
+NUDGE_V = 0.2  # m/s forward/back
+NUDGE_VY = float(os.environ.get("GO2HUB_NUDGE_VY", "0.3"))  # m/s sideways: the Go2 strafe has a deadband / slow start
+NUDGE_STALL_S = 1.5  # no progress this long after it started moving (the brake stopped it) = done, not ok
+def _brake_stopped(hub) -> bool:
+    bk = getattr(hub, "brake", None)
+    bi = getattr(bk, "info", None) if bk is not None else None
+    return bool(bi is not None and bi.stopped)
+
+
+NUDGE_YAW_K = 1.5  # rad/s per rad: hold the starting heading while a nudge translates (12-17: straight 0.35 m nudges
+NUDGE_WZ_MAX = 0.3  # along a wall came out turned 2-5 deg each, toward the wall). UNVERIFIED on the dog: small yaw
+# rates may fall under its turn deadband, in which case this does nothing.
+NUDGE_START_S = 4.0  # 12-17: a strafe needs a held command before the dog moves (operator: "had to hold it down"); the
+# old 1.5 s stall check gave up before it started and blamed the brake (brake was not active)
 PASS = ("hello", "ping", "memory_query", "tag_place", "untag_place")  # handled by the normal / memory handlers
 # Role "watch" (an external task source such as a Watch camera, github.com/isaiahbjork/watch; PROTOCOL.md "External cameras"): paired
 # like a pilot, but it can only start agent tasks and cancel its OWN task. Everything else it sends is dropped: no
@@ -208,7 +220,8 @@ class AgentHook:
                     rep.on_agent_event(m)
             elif t == "agent_status":
                 self.status = {k: m.get(k) for k in ("status", "model", "effort", "task", "step", "calls", "viewpoints",
-                                                     "id", "reason", "chat", "queued")}
+                                                     "id", "reason", "chat", "queued", "cost_usd", "elapsed_s",
+                                                     "cap")}
                 if m.get("status") == "working" and m.get("id") in self.followups:
                     # a follow-up the task did not get to: the agent runs it as the next task in the same chat
                     self.followups.discard(m.get("id"))
@@ -303,8 +316,11 @@ class AgentHook:
                 cues = getattr(hub, "cues", None)
                 if cues is not None:
                     cues.task_started()  # scan the recent dog / rider frames for people (go2hub/personcues.py)
-                hub._push(self.cid, {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat,
-                                     "from": hub._name(cid), "role": role})  # role "watch" = a camera asked
+                fwd = {"t": "agent_task", "text": text, "id": m.get("id"), "chat": chat, "from": hub._name(cid),
+                       "role": role}  # role "watch" = a camera asked
+                if role == "pilot":  # heelbench 12-17: the run picks the model and effort (Fable vs Opus)
+                    fwd.update({k: m[k] for k in ("model", "effort", "profile") if isinstance(m.get(k), str)})
+                hub._push(self.cid, fwd)
             return True
         if t == "agent_cancel":
             if role == "watch" and not (self.armed and self.task_src == cid):
@@ -450,8 +466,10 @@ class AgentHook:
             if d >= 0.02:
                 ux, uy = dx / d, dy / d
                 c, sn = math.cos(p0["yaw"]), math.sin(p0["yaw"])
-                deadline = time.monotonic() + d / NUDGE_V * 2.5 + 2.0
-                best, best_t = 0.0, time.monotonic()
+                v = NUDGE_V if abs(ux) >= abs(uy) else NUDGE_VY
+                t_start = time.monotonic()
+                deadline = t_start + d / v * 2.5 + NUDGE_START_S
+                best, best_t = 0.0, t_start
                 while True:
                     if s.controller != cid:
                         ok, reason = False, "control taken"
@@ -464,13 +482,20 @@ class AgentHook:
                     now = time.monotonic()
                     if moved > best + 0.01:
                         best, best_t = moved, now
+                    elif best < 0.02 and now - t_start < NUDGE_START_S and not _brake_stopped(hub):
+                        pass  # not moving yet and nothing blocking: keep commanding (start-up)
                     elif now - best_t > NUDGE_STALL_S:
-                        ok, reason = False, "stopped short: the brake (obstacle in the way)"
+                        bk = getattr(hub, "brake", None)
+                        bi = getattr(bk, "info", None) if bk is not None else None
+                        braking = bool(bi.stopped or bi.active) if bi is not None else True
+                        ok, reason = False, ("stopped short: the brake (obstacle in the way)" if braking or best >= 0.02
+                                             else "did not start moving")
                         break
                     if now > deadline:
                         ok, reason = False, "timeout"
                         break
-                    if not s.move(cid, ux * NUDGE_V, uy * NUDGE_V, 0.0):
+                    hold = max(-NUDGE_WZ_MAX, min(NUDGE_WZ_MAX, NUDGE_YAW_K * _wrap(p0["yaw"] - p["yaw"])))
+                    if not s.move(cid, ux * v, uy * v, hold):
                         ok, reason = False, "move refused"
                         break
                     await asyncio.sleep(0.05)
@@ -553,8 +578,14 @@ class AgentHook:
         if name in ("stand", "rise_sit") or (name == "euler" and abs(params["pitch"]) < 1e-3):
             self.posed = None
 
-            async def later():  # let StandUp / RiseSit finish before StopMove / ApiControl off
-                await asyncio.sleep(3.0)
+            async def later():  # let StandUp / RiseSit / the level Euler finish before StopMove / ApiControl off
+                await asyncio.sleep(1.5)
+                # 12-17 heelbench: after Euler back to 0 the dog ignored every Move (goals "driving" with the dog
+                # still, nudges timing out) until the run ended. BalanceStand unlocks walking again (Unitree:
+                # needed after StandUp / pose changes before walking).
+                if s.controller == cid and self.posed is None:
+                    hub.actions.handle(cid, {"name": "balance", "params": None, "id": f"{rid}-balance"}, agent=True)
+                await asyncio.sleep(1.5)
                 if s.controller == cid and self.posed is None and (self.turn is None or self.turn.done()):
                     s.release_agent(f"pose {name} done")
             tk = asyncio.get_running_loop().create_task(later())

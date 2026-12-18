@@ -248,6 +248,15 @@ class RealLink(_MoveVia):
                 r = find_rssi(data)
                 if r is not None:
                     self.stats.rssi_dbm = r
+            if topic in ("rt/lf/lowstate", "rt/lf/sportmodestate"):  # field + rate survey, once per connection
+                sv = self.__dict__.setdefault("_survey", {})
+                n = sv.setdefault(topic, [0, time.monotonic(), False])
+                n[0] += 1
+                if n[0] == 1:
+                    log.info("%s sample: %s", topic, json.dumps(data, default=str)[:2500])
+                if not n[2] and time.monotonic() - n[1] >= 10.0:
+                    n[2] = True
+                    log.info("%s rate: %.1f Hz", topic, (n[0] - 1) / (time.monotonic() - n[1]))
             if topic == "rt/lf/lowstate":
                 try:
                     self.soc = data["bms_state"]["soc"]
@@ -255,6 +264,14 @@ class RealLink(_MoveVia):
                 except (KeyError, TypeError):
                     pass
                 self.temps = read_temps(data)
+                if not getattr(self, "_low_fields_logged", False):  # which joint fields the dog really sends (torque?)
+                    self._low_fields_logged = True
+                    ms = data.get("motor_state") if isinstance(data, dict) else None
+                    log.info("lowstate fields: top %s; motor_state[%s] %s; motor 0 %s",
+                             sorted(data)[:40] if isinstance(data, dict) else type(data).__name__,
+                             len(ms) if isinstance(ms, list) else "-",
+                             sorted(ms[0]) if isinstance(ms, list) and ms and isinstance(ms[0], dict) else "-",
+                             json.dumps(ms[0])[:300] if isinstance(ms, list) and ms else "-")
             self.sink.on_topic(ts, topic, data)
 
         for t in dict.fromkeys(TOPICS_STATE + TOPICS_EXTRA + self.extra_topics):
@@ -271,6 +288,10 @@ class RealLink(_MoveVia):
             except Exception:
                 log.warning("disableTrafficSaving failed", exc_info=True)
             dc.pub_sub.subscribe(TOPIC_LIDAR, on_msg)
+            try:  # 12-17: the dog booted with its LiDAR off (0 Hz, video + state fine): switch it on every link-up
+                dc.pub_sub.publish_without_callback("rt/utlidar/switch", "on")
+            except Exception:
+                log.warning("lidar switch on failed", exc_info=True)
         if self.want_video:
             conn.video.switchVideoChannel(True)
             track = next(t.receiver.track for t in conn.pc.getTransceivers() if t.kind == "video")
@@ -279,6 +300,9 @@ class RealLink(_MoveVia):
         await self.query_avoid()
         save_last(self.ip)
         self.connected = True
+        if self.avoid is not True:  # 12-17: avoidance must be on; after a reboot the dog came up without it
+            log.info("obstacle avoidance %s at link-up: switching it on", self.avoid)
+            self.send("AvoidSwitch", {"enable": True})
         self.sink.on_link(True)
 
     def _hook_heartbeat(self, dc):

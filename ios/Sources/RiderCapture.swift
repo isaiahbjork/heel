@@ -362,12 +362,38 @@ nonisolated final class RiderCapture: NSObject, AVCaptureVideoDataOutputSampleBu
         }
         if ok, let b = base(of: lens) { _ = setZoom(b, x: 0.5, y: 0.5) }
         queue.async { [session] in session.startRunning() }
+        startWatchdog()
         return ok
+    }
+
+    // 12-16: the rider camera dropped mid-run (low-battery alert / interruption). iOS pauses the capture
+    // session on interruptions and does not always resume it: while Rider mode is on, restart it every 2 s if it
+    // is not running, and ask for a keyframe so the hub's decoder picks the stream up again.
+    private var wanted = false
+    private var watchdog: DispatchSourceTimer?
+
+    private func startWatchdog() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wanted = true
+            self.watchdog?.cancel()
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + 2, repeating: 2)
+            t.setEventHandler { [weak self] in
+                guard let self, self.wanted, !self.session.isRunning else { return }
+                self.session.startRunning()
+                if self.session.isRunning { self.requestKeyframe() }
+            }
+            t.resume()
+            self.watchdog = t
+        }
     }
 
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.wanted = false
+            self.watchdog?.cancel(); self.watchdog = nil
             self.lock.lock(); self.torch.on = false; self.lock.unlock()
             self.applyTorch()  // never leave the light on after Rider mode
             self.session.stopRunning()

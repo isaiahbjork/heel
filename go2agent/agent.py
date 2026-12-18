@@ -24,12 +24,14 @@ from pathlib import Path
 from . import chats as chatstore
 from . import detector, extcams, locate, mapimg
 from .hubclient import HubClient, resize_jpeg
-from .tools import SYSTEM, TOOLS
+from .tools import PROFILES, SYSTEM, TOOLS
 
 log = logging.getLogger("go2agent")
 
 MODEL = "claude-opus-5-5"  # one model for every call (planning, ranking, confirmation)
 EFFORT = os.environ.get("GO2AGENT_EFFORT", "medium")
+MODELS = ("claude-opus-5-5", "claude-fable-5-2")  # a task may pick one (heelbench model comparison, 12-17)
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 KEY_PATH = Path(os.environ.get("GO2AGENT_KEY_FILE", str(Path.home() / ".anthropic_api_key")))
 # Server-side refusal fallback would re-run a declined request on ANOTHER model: off, so every call stays on MODEL.
 FALLBACKS = False
@@ -54,15 +56,26 @@ MAX_TASK_MIN = float(os.environ.get("GO2AGENT_MAX_TASK_MIN", "0"))  # 0 = no cap
 CAP_GRACE_CALLS = 3
 # claude-opus-5-5 list prices, $ per 1M tokens (claude-api skill, cached 2026-11-03): input 4, output 20, cache read
 # 0.20, cache write 1.25 x input. Display / safety only.
-PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}
+PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}  # Opus 5.5 $/MTok
+PRICES = {"claude-opus-5-5": PRICE,  # cache_write 5-min 1.25x input: UNVERIFIED for Opus 5.5
+          "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write": 10.0}}
 FAR_HIT_M = 6.0  # a drive-time detector hit further than this does not pause the drive (12-12: blue barrels 11 m off)
 HIT_SKIP_M = 1.5  # a hit this close to one Claude already rejected does not pause again
-LOOK_STEPS = 5
+LOOK_STEPS = 6  # 60 deg apart: the rider wide lens (~70 deg, UNVERIFIED) overlaps for a full 360
 HIT_SCORE = 0.45  # detector score that pauses a drive
 # go_to does not block (go2live 12-13: the model keeps thinking while the dog drives): it waits this long for
 # a quick outcome (refused, no path, route check, a short hop arriving), then returns "driving" and the drive goes on
 # in the background; its end arrives as a note. GO2AGENT_GO_TO_HOLD_S=inf = the old blocking go_to.
 GO_TO_HOLD_S = float(os.environ.get("GO2AGENT_GO_TO_HOLD_S", "4"))
+RIDER_HFOV = {"wide": 69.0, "ultrawide": 106.0}  # rider phone lenses, long side, degrees (UNVERIFIED, as in personcues)
+ROUTE_MAX = 12  # waypoints in one go_to(then=[...])
+ROUTE_HOLD_S = 0.3  # a queued route leg returns at once (its end comes through the drive monitor)
+# map_note "searched" (12-17: the agent called a bin searched from one spot ~1 m out; the hammer was behind its wheel,
+# visible only looking down the wall/bin gap from 0.3 m): an object needs close photos from two sides
+VIEW_NEAR_M = 1.3  # a close view: the lens within this of the object's noted position
+VIEW_FAR_M = 2.5
+VIEW_APART_DEG = 100.0  # two close views this far round the object = two sides (the two ends of a thing at a wall)
+GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
 WAIT_MAX_S = 120.0
 EXPLORE_UNSEEN = os.environ.get("GO2AGENT_EXPLORE_UNSEEN", "1") != "0"  # drive into never-seen floor without pausing
 STALL_S = float(os.environ.get("GO2AGENT_STALL_S", "10"))  # wait() returns early when a drive makes no progress
@@ -198,6 +211,21 @@ class Task:
     step: str = ""
     viewpoints: list = field(default_factory=list)  # visited / sent: {x, y, n}
     planned: list = field(default_factory=list)  # Claude's remaining ranked list
+    notebook: list = field(default_factory=list)  # the agent's own place notebook (map_note), this task
+    shots: list = field(default_factory=list)  # deliberate photos: {x, y, yaw (camera), fid, tilt, lens, t}
+    gate: dict = field(default_factory=dict)  # map_note name -> times "searched" was refused for missing views
+    tilt_deg: float = 0.0
+    queue: list = field(default_factory=list)  # go_to(then=[...]): waypoints still to drive after the current goal
+    route: dict | None = None  # the running route: {n, done, skipped}
+    route_gen: int = 0  # bumped whenever the model moves the dog itself: a queued leg from before is dropped
+    go_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # held while a queued route leg issues its goal
+    bg: set = field(default_factory=set)  # route runner tasks (kept referenced)
+    frames_cursor: float = 0.0  # frames_at(): the newest stored frame already shown
+    profile: str = ""  # "search" = the search prompt + tool subset (heelbench find-items); "" = everything
+    limit_min: float | None = None  # time limit when the sender gave one (heelbench)
+    model: str = ""  # per task (heelbench picks it); "" = MODEL
+    effort: str = ""
+    tagged: list = field(default_factory=list)  # tag_place names this task (found items: no more scrubber leads)
     mem_hits: list = field(default_factory=list)
     paused_at: list = field(default_factory=list)  # (x, y) of detector hits already shown to Claude
     found: dict | None = None
@@ -268,7 +296,7 @@ class Agent:
         if t is not None and self.runner is not None and not self.runner.done():
             st = {"status": "working", "model": MODEL, "effort": EFFORT, "id": t.id, "task": t.text[:200], "step": t.step,
                   "calls": t.calls, "viewpoints": _vps(t), "chat": t.chat, "queued": len(t.inbox),
-                  "cost_usd": round(_cost(t.usage), 3), "elapsed_s": round(time.time() - t.t0),
+                  "cost_usd": round(_cost(t.usage, t.model), 3), "elapsed_s": round(time.time() - t.t0),
                   "cap": {"cost_usd": MAX_COST_USD, "minutes": MAX_TASK_MIN}}
         else:
             self.status = self._base_status()
@@ -299,7 +327,8 @@ class Agent:
                 # hand it to the running task as live news instead of failing it as "busy"
                 await self.followup(m.get("id"), str(m.get("text") or ""), watch=True)
             else:
-                await self.start(m.get("id"), str(m.get("text") or ""), m.get("chat"), role=m.get("role"))
+                await self.start(m.get("id"), str(m.get("text") or ""), m.get("chat"), role=m.get("role"),
+                                 model=m.get("model"), effort=m.get("effort"), profile=m.get("profile"))
         elif t == "agent_cancel":
             self.cancel(m.get("reason") or "cancel")
         elif t == "state" and self.working():
@@ -324,7 +353,8 @@ class Agent:
             self.chats.add_event(chat, dict(msg, ts=time.time()))
         await self.hub.send(**msg)
 
-    async def start(self, tid, text: str, chat=None, echoed: bool = False, role=None) -> None:
+    async def start(self, tid, text: str, chat=None, echoed: bool = False, role=None, model=None, effort=None,
+                    profile=None) -> None:
         cid = chatstore.safe_id(chat) or chatstore.safe_id(f"task-{tid}")
         if self.working():
             await self.hub.send(t="agent_event", id=tid, chat=cid, kind="failed",
@@ -338,6 +368,12 @@ class Agent:
         # the hub tags forwarded tasks with role ("watch" | "pilot", ws/watch-hub 8b5c6e73c); older hubs: by id/chat/text
         watch = role == "watch" if role in ("watch", "pilot") else _from_watch(tid, text, cid)
         self.task = Task(tid, text.strip(), chat=cid, source="watch" if watch else "person")
+        self.task.limit_min = _deadline_min(text)
+        self.task.profile = profile if profile in PROFILES else ""
+        self.task.model = model if model in MODELS else MODEL
+        self.task.effort = effort if effort in EFFORTS else EFFORT
+        log.info("task %s on %s / effort %s / profile %s", tid, self.task.model, self.task.effort,
+                 self.task.profile or "full")
         self.task.target = detector.target_from_text(text)
         c = self.chats.load(cid)
         if not c["title"]:
@@ -358,8 +394,25 @@ class Agent:
         for f in self.task.frames.values():
             if f.get("live") and f.get("task") != tid:
                 f["live"] = f.get("t", 0) > time.time() - LIVE_MAX_S  # an older task's frame is not "now" any more
-        self.runner = asyncio.create_task(self._run(self.task))
+        t = self.task
+        self.runner = asyncio.create_task(self._run(t))
+        t.began = False
+        self.runner.add_done_callback(lambda fut, t=t: self._runner_done(fut, t))
         await self.push_status()
+
+    def _runner_done(self, fut, t) -> None:
+        """A task cancelled before its coroutine ever ran never reaches _run's handler, so nobody heard it stop
+        (12-15: Operator stop right after the task went out left the bench and the app waiting). End it here."""
+        if fut.cancelled() and not getattr(t, "began", True):
+            async def end():
+                reason = t.cancel_reason or "cancelled"
+                await self.event("cancelled", f"Stopped ({reason}).", reason=reason)
+                log.info("task %s ended: cancelled (%s) before it started", t.id, reason)
+                if self.runner is fut:
+                    self.runner = None
+                t.step = "done"
+                await self.push_status()
+            asyncio.ensure_future(end())
 
     async def followup(self, mid, text: str, watch: bool = False) -> None:
         """The user wrote again in the running chat: queue it; Claude gets it right after the current tool call (as user
@@ -494,12 +547,18 @@ class Agent:
                  f"Dog pose: x {pose.get('x', 0):.2f}, y {pose.get('y', 0):.2f}, yaw {math.degrees(pose.get('yaw', 0)):.0f} deg.",
                  "Mode: " + ("PLAN ONLY (the dog will not move; plan and show viewpoints)" if plan_only else "DRIVE (the dog moves)")
                  + ("" if dimos else "; DimOS planner is NOT connected, go_to will fail"),
-                 self._limits_line(),
+                 self._limits_line(t),
                  f"Local detector target: {t.target.label() if t.target else 'none (no simple colour in the task)'}.",
                  _cams_block(st.get("cameras"), (st.get("map") or {}).get("T_M_odom"))]
         return "\n".join(lines)
 
-    def _limits_line(self) -> str:
+    def _limits_line(self, t: Task | None = None) -> str:
+        dl = _deadline_min(t.text) if t is not None else None
+        if dl is not None:
+            # one time number only (12-15: with "safety cap ... / 30 min" next to "You have 10 minutes" the agent
+            # thought 13.8 min were left at 3:24)
+            return (f"Time: the task gives you {dl:g} min; every turn shows the time used and left. That is your only "
+                    f"time limit. A ${MAX_COST_USD:g} cost safety cap also applies; the user sees the cost live and can Stop.")
         caps = []
         if self.max_viewpoints is not None:
             caps.append(f"{self.max_viewpoints} viewpoints")
@@ -510,7 +569,7 @@ class Agent:
                 " (the user sees the cost live and can Stop). Work until the task is done.")
 
     def _over_cap(self, t: Task) -> str | None:
-        c, m = _cost(t.usage), (time.time() - t.t0) / 60.0
+        c, m = _cost(t.usage, t.model), (time.time() - t.t0) / 60.0
         if MAX_COST_USD and c >= MAX_COST_USD:
             return f"${c:.2f} spent (cap ${MAX_COST_USD:g})"
         if MAX_TASK_MIN and m >= MAX_TASK_MIN:
@@ -548,18 +607,22 @@ class Agent:
         return [{"type": "text", "text": self._frame_note(t, fid) + " (the event snapshot named in the task)"},
                 img_block(view)]
 
-    async def _create(self, client, messages):
-        kw = dict(model=MODEL, max_tokens=16000,
-                  system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
-                  tools=TOOLS, messages=messages,
+    async def _create(self, client, messages, t: Task | None = None):
+        model = (t.model if t is not None and t.model else MODEL)
+        effort = (t.effort if t is not None and t.effort else EFFORT)
+        system, tools = PROFILES.get(t.profile if t is not None else "", (SYSTEM, TOOLS))
+        kw = dict(model=model, max_tokens=32000 if effort in ("xhigh", "max") else 16000,
+                  system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                  tools=tools, messages=messages,
                   thinking={"type": "adaptive", "display": "summarized"},
-                  output_config={"effort": EFFORT},
+                  output_config={"effort": effort},
                   cache_control={"type": "ephemeral"})  # auto: caches the growing conversation too
         if FALLBACKS:
             kw.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
         return await client.beta.messages.create(**kw)
 
     async def _run(self, t: Task) -> None:
+        t.began = True
         import anthropic
 
         client = self.client()
@@ -577,13 +640,15 @@ class Agent:
         except Exception:  # a missing snapshot never blocks the task
             log.exception("event snapshot for the task")
             extra = []
-        if not follow:
-            extra = extra + await self._start_views(t)
         if messages and messages[-1].get("role") == "user":
             messages[-1]["content"] = list(messages[-1]["content"]) + [first] + extra
         else:
             messages.append({"role": "user", "content": [first] + extra})
         try:
+            if not follow:  # every dog camera with the task; inside the try so a Stop here still ends with an event
+                views = await self._start_views(t)
+                if views:
+                    messages[-1]["content"] = list(messages[-1]["content"]) + views
             while True:
                 self.check()
                 if self.max_calls is not None and t.calls >= self.max_calls:
@@ -597,7 +662,7 @@ class Agent:
                 t.calls += 1
                 await self.push_status()
                 try:
-                    resp = await self._create(client, messages)
+                    resp = await self._create(client, messages, t)
                 except anthropic.AuthenticationError:
                     self._client = None
                     await self._finish("failed", "the API key was rejected: check ~/.anthropic_api_key")
@@ -688,12 +753,11 @@ class Agent:
                 if len(results) > len(uses) and t.drive is not None:
                     results.append({"type": "text", "text": self._progress_line(t)})
                 used = time.time() - t.t0
-                dl = re.search(r"you have (\d+(?:\.\d+)?) min", t.text, re.I)
-                clock = f"Task clock: {used:.0f} s since the task started"
-                if dl:
-                    left = float(dl.group(1)) * 60 - used
-                    clock += f"; {max(0, left):.0f} s left of the {dl.group(1)} min you were given"
-                results.append({"type": "text", "text": clock + "."})
+                dl = _deadline_min(t.text)
+                clock = f"Task clock: {_mmss(used)} used"
+                if dl is not None:
+                    clock += f"; {_mmss(max(0.0, dl * 60 - used))} left of your {_mmss(dl * 60)}"
+                results.append({"type": "text", "text": clock + " (min:sec)."})
                 if self.max_calls is not None and t.calls == self.max_calls - 1:
                     results.append({"type": "text", "text": "Budget: your next model call is the last one. Call report now."})
                 cap = self._over_cap(t)
@@ -714,6 +778,7 @@ class Agent:
             await self._stop_goal()
             await self.event("failed", f"agent error: {type(e).__name__}: {e}"[:300])
         finally:
+            self._route_clear(t)  # no queued waypoint goes out after the task
             await self._drop_drive(t)
             t.step = "done"
             self.runner = None
@@ -769,6 +834,10 @@ class Agent:
         await self.push_status()
         fn = getattr(self, "tool_" + name, None)
         halted = None
+        if name in MOTION_TOOLS or name in ("go_to", "stop"):
+            self._route_clear(t)  # the model moves the dog itself: the rest of a queued route is dropped
+            async with t.go_lock:  # a queued leg that is issuing its goal right now finishes (or aborts) first
+                pass
         if name in MOTION_TOOLS and t.drive is not None and fn is not None:
             halted = await self._halt_drive(t, name)
         if fn is None:
@@ -795,7 +864,7 @@ class Agent:
             content = [{"type": "text", "text": halted}] + content if isinstance(content, list) else \
                 f"{halted}\n{content}"
         frames = [f for f in t.tool_frames if isinstance(f, int) and f > 0]
-        log.info("tool %s -> %s%s", name, "error: " + str(content)[:200] if err else "ok",
+        log.info("tool %s -> %s%s", name, "error: " + str(content)[:600] if err else "ok",
                  f" frames {frames}" if frames else "")
         if not finished:
             await self.event("tool", None, tool=name, call=call, phase="result", ok=not err, frames=frames)
@@ -872,13 +941,18 @@ class Agent:
             target = {"x": x, "y": y, "label": "detector hit"}
         pose = self.pose()
         cams = [c for c in self._placed(self.hub.state.get("cameras") or []) if c.get("pos") or c.get("footprint")]
+        mark = {"seen": "todo", "candidate": "?", "searched": "ok", "not_it": "x", "found": "FOUND", "blocked": "blocked"}
+        notes = [{"name": f"[{mark.get(n['status'], n['status'])}] {n['name']}"[:24], "x": n["x"], "y": n["y"]}
+                 for n in t.notebook]  # your own notebook, drawn like places
         png, meta = await asyncio.to_thread(
-            mapimg.render, pose, grid=self.hub.grid, cloud=cloud, coverage=cov, places=places, hits=t.mem_hits,
+            mapimg.render, pose, grid=self.hub.grid, cloud=cloud, coverage=cov, places=list(places) + notes,
+            hits=t.mem_hits,
             viewpoints=t.viewpoints, planned=[{**p, "n": len(t.viewpoints) + k} for k, p in enumerate(t.planned, 1)],
             path=d.get("path") or [], target=target, ground_z=(cloud or {}).get("ground_z"), title=t.text[:60],
             cameras=cams)
         info = {"dog": {k: round(v, 2) for k, v in pose.items()}, "extent": {k: float(v) for k, v in meta.items()},
-                "places": [p.get("name") for p in places][:20], "coverage": cov is not None,
+                "places": [p.get("name") for p in places][:20], "notebook_drawn": len(notes),
+                "coverage": cov is not None,
                 "map_points": (cloud or {}).get("count", 0), "viewpoints_left": self._vp_left(t)}
         if cams:
             info["cameras_drawn"] = [c["id"] for c in cams]
@@ -897,6 +971,7 @@ class Agent:
             pose = self.pose()
             hits = self._detect(t, j, pose)
             fid = await self._shown(t, j, pose, src="camera_frames")
+            self._shot(t, fid, "dog")
             content.append(img_block(j))
             content.append({"type": "text", "text": self._frame_note(t, fid) + " " +
                             json.dumps({"frame_id": fid, "pose": _r(pose), "center_range_m": self._center_range(pose),
@@ -918,7 +993,13 @@ class Agent:
             j = await self._frame(t)
             pose = self.pose()
             hits = self._detect(t, j, pose) if j else []
-            if j:
+            rp = None  # 12-17: a 4K still per heading made each spin ~75 s (5 of 18 min); spins use the dog camera again
+            if rp:
+                content.append({"type": "text", "text": f"heading {k + 1}/{self.look_steps}, yaw "
+                                f"{round(math.degrees(pose['yaw']))} deg: rider 4K still (camera_zoom it for detail)"})
+                content += rp
+                fid = None
+            elif j:
                 fid = await self._shown(t, j, pose, src="look_around")
                 content.append(img_block(j))
                 content.append({"type": "text", "text": self._frame_note(t, fid) + " " + json.dumps(
@@ -1010,6 +1091,7 @@ class Agent:
         if not r or not r.get("ok"):
             return f"tilt refused: {(r or {}).get('reason') or 'no answer from the hub'}", True
         t.posed = "tilt" if abs(p) > 0.05 else None
+        t.tilt_deg = p
         await asyncio.sleep(1.0)
         self.check()
         return json.dumps({"pitch_deg": p, "note": "body pitched (+ = nose down, UNVERIFIED sign); the camera "
@@ -1084,10 +1166,39 @@ class Agent:
             return None
 
     async def tool_go_to(self, t: Task, x, y, stop_m: float = 0.0, plan=None, sure: bool = False,
-                         accept_route: bool = False):
+                         accept_route: bool = False, then=None):
+        """go_to; with then=[{x, y}, ...] a route: the dog drives through every waypoint without a model call in
+        between (12-17: "map the entire yard first, fast"; 56 % of a run was the dog waiting on the model)."""
+        pts = []
+        for q in (then if isinstance(then, list) else [])[:ROUTE_MAX]:
+            try:
+                pts.append({"x": round(float(q["x"]), 2), "y": round(float(q["y"]), 2)})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not pts or self.plan_only():
+            return await self._go_to(t, x, y, stop_m=stop_m, plan=plan, sure=sure, accept_route=accept_route)
+        t.queue, t.route = pts, {"n": len(pts) + 1, "done": 0, "skipped": []}
+        t.planned = [dict(q) for q in pts[:10]]
+        res = await self._go_to(t, x, y, stop_m=stop_m, plan=None, sure=sure, accept_route=True)
+        c, err = self._res(res)
+        note = (f"ROUTE: {len(pts)} more waypoint(s) queued; the dog drives through all of them without stopping and "
+                "ROUTE ENDED arrives as a note. Meanwhile: frames_at() (what it just passed), map_note, map_image, "
+                "camera_zoom. Any move of yours (go_to, face, nudge, look_around, tilt, stop) drops the rest of the route.")
+        if not err and t.drive is not None:
+            return _append(c, note)
+        # the first leg ended inside the hold (arrived at once, or refused): carry on with the queue
+        self._route_leg(t, x, y, c, err)
+        self._spawn(t, self._route_next(t, t.route_gen))
+        return _append(c, ("first waypoint skipped, the route goes on. " if err else "") + note)
+
+    async def _go_to(self, t: Task, x, y, stop_m: float = 0.0, plan=None, sure: bool = False,
+                     accept_route: bool = False, _gen: int | None = None):
         x, y, stop_m = float(x), float(y), max(0.0, min(3.0, float(stop_m or 0.0)))
         if not (math.isfinite(x) and math.isfinite(y)):
             return "x, y must be numbers", True
+
+        def dropped() -> bool:  # a queued route leg whose route the model replaced meanwhile
+            return _gen is not None and (_gen != t.route_gen or t.route is None)
         approach = stop_m > 0
         cont = t.trip is not None and math.hypot(x - t.trip["x"], y - t.trip["y"]) < 0.5  # next leg of the same trip
         if not cont:
@@ -1113,6 +1224,8 @@ class Agent:
             if why:
                 return f"could not stand up before driving: {why}", True
         snap, walls = await self._snap(gx, gy, pose, target=(x, y) if approach else None, stop_m=stop_m)
+        if dropped():
+            return "route dropped", True
         snap_note = None
         if snap is not None:
             ax, ay = gx, gy
@@ -1120,9 +1233,10 @@ class Agent:
             if snap["moved_m"] >= 0.05 or not snap["ok_1m"]:
                 snap_note = {"asked": [round(ax, 2), round(ay, 2)], "sent": [gx, gy], "clear_m": snap["clear_m"],
                              "asked_clear_m": snap["asked_clear_m"], "moved_m": snap["moved_m"],
-                             "note": ("moved to open space (>= 1 m from recorded obstacles)" if snap["ok_1m"] else
-                                      "no point with 1 m clearance nearby (tight spot): sent the most open one; "
-                                      "consider clearance() and nudge there")}
+                             "note": ("moved to open space (>= 1 m from recorded obstacles). " + GET_CLOSE
+                                      if snap["ok_1m"] else
+                                      "no point with 1 m clearance nearby (tight spot): sent the most open one. "
+                                      + GET_CLOSE)}
                 log.info("goal snapped (%.2f, %.2f) -> (%.2f, %.2f) clear %.2f (asked %.2f)", ax, ay, gx, gy,
                          snap["clear_m"], snap["asked_clear_m"])
         straight = math.hypot(gx - pose["x"], gy - pose["y"])
@@ -1192,7 +1306,8 @@ class Agent:
         t.drive = asyncio.create_task(self._drive_bg(t, gx, gy, seq0, d, approach, trip, snap_note))
         drive = t.drive
         t.wake.clear()
-        await asyncio.wait({drive}, timeout=GO_TO_HOLD_S if math.isfinite(GO_TO_HOLD_S) else None)
+        hold = ROUTE_HOLD_S if _gen is not None else (GO_TO_HOLD_S if math.isfinite(GO_TO_HOLD_S) else None)
+        await asyncio.wait({drive}, timeout=hold)
         if drive.done():
             if t.drive is drive:
                 t.drive, t.drive_info = None, None
@@ -1238,10 +1353,19 @@ class Agent:
             return
         self._note_stuck(t, res)
         content, err = (res[0], bool(res[1])) if isinstance(res, tuple) else (res, False)
+        if t.route is not None:  # a route leg: no note per leg, the next waypoint goes out at once
+            self._route_leg(t, info["gx"] if info else None, info["gy"] if info else None, content, err)
+            if t.queue:
+                self._spawn(t, self._route_next(t, t.route_gen))
+            else:
+                self._route_end(t)
+            return
         head = f"DRIVE ENDED (goal {info['n']} ({info['gx']}, {info['gy']}))" if info else "DRIVE ENDED"
         head += " with a problem:" if err else ":"
         blocks = [{"type": "text", "text": head}]
         blocks += content if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+        if err and re.search(r"blocked|wide|no path|clear", str(content)):
+            blocks.append({"type": "text", "text": GET_CLOSE})  # 12-17: the planner refused bin gaps, the agent left
         t.notes.append(blocks)
         log.info("%s %s", head, str(content)[:200] if not isinstance(content, list) else "(blocks)")
         t.wake.set()
@@ -1304,12 +1428,12 @@ class Agent:
             self.check()
             if self._has_news(t, any_cue):
                 return "news"
-            if t.drive is None and not any_cue:
+            if t.drive is None and t.route is None and not t.bg and not any_cue:
                 return "not driving"
             p = self.pose()
             if p and p0 and math.hypot(p["x"] - p0["x"], p["y"] - p0["y"]) > 0.15:
                 p0, moved_at = p, time.monotonic()
-            elif t.drive is not None and time.monotonic() - moved_at > STALL_S:
+            elif (t.drive is not None or t.route is not None) and time.monotonic() - moved_at > STALL_S:
                 return "stalled"  # heelbench 12-14: two 30 s waits on a dog that was not moving
             left = end - time.monotonic()
             if left <= 0:
@@ -1690,6 +1814,10 @@ class Agent:
                             "(3 cm side / 0.15 m front) and nudge again; ") +
                            "re-centre with a small left_m (+ = left) away from the close side, or face square to the "
                            "opening first. Do not repeat the same nudge unchanged.")
+        went = math.hypot(*(r.get("moved") or [0, 0])[:2]) >= 0.05 or abs(r.get("turned") or 0.0) >= math.radians(5)
+        if not r.get("ok") and went and "brake" in str(r.get("reason") or ""):
+            out["note"] = "moved part of the way, then the brake held it: that is as close as it goes in this direction"
+            return json.dumps(out)
         return json.dumps(out), not r.get("ok")
 
     async def tool_clearance(self, t: Task):
@@ -1739,7 +1867,326 @@ class Agent:
         if not name:
             return "name is empty", True
         await self.hub.send(t="tag_place", name=name)
-        return json.dumps({"tagged": name, "pose": _r(self.pose())})
+        t.tagged.append(name.lower())
+        return json.dumps({"tagged": name, "pose": _r(self.pose()),
+                           "next": "this item is done: do not search for it again; go on with the items still missing"})
+
+    # 12-17: "make a custom memory where it tracks the photos and its own memory of where things are: the tree
+    # is here and I already searched it". The CLIP memory_search kept sending it back to vague whole-frame matches.
+    # ---- routes: go_to(then=[...]) ------------------------------------------------------------------------
+    @staticmethod
+    def _res(out):
+        """(content, is_error) of an inner tool call."""
+        if isinstance(out, tuple):
+            return out[0], bool(out[1])
+        return out, False
+
+    @staticmethod
+    def _spawn(t: Task, coro) -> None:
+        tk = asyncio.create_task(coro)
+        t.bg.add(tk)
+        tk.add_done_callback(t.bg.discard)
+
+    def _route_clear(self, t: Task) -> None:
+        if t.queue or t.route is not None:
+            log.info("route dropped (%d waypoints left)", len(t.queue))
+        t.queue, t.route = [], None
+        t.route_gen += 1
+
+    @staticmethod
+    def _route_leg(t: Task, x, y, content, err) -> None:
+        r = t.route
+        if r is None:
+            return
+        txt = content if isinstance(content, str) else " ".join(
+            b.get("text", "") for b in content if isinstance(b, dict))
+        if not err and '"result": "leg reached' in txt and x is not None and r.get("again", 0) < 3:
+            r["again"] = r.get("again", 0) + 1  # paused at the edge of seen floor: the same waypoint again = next leg
+            t.queue.insert(0, {"x": x, "y": y})
+            return
+        r["again"] = 0
+        if err:
+            r["skipped"].append({"x": x, "y": y, "why": re.sub(r"\s+", " ", txt)[:140]})
+        else:
+            r["done"] += 1
+
+    async def _unexplored(self, k: int = 4) -> list | None:
+        """The biggest reachable openings into never-seen space (frontiers); None when the map cannot say."""
+        p = self.pose()
+        try:
+            cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+            fr = await asyncio.to_thread(lambda: locate.frontiers(
+                cloud, (p["x"], p["y"], p["yaw"]), locate.occupancy(cloud, self.hub.grid, h_lo=locate.WALL_LO)))
+        except Exception:
+            log.warning("unexplored: frontiers failed", exc_info=True)
+            return None
+        if not fr:
+            return None
+        fs = [f for f in fr.get("frontiers") or [] if (f.get("size_m") or 0) >= 0.6]
+        return [{"x": f["x"], "y": f["y"], "size_m": f.get("size_m"), "walk_m": f.get("walk_m")}
+                for f in sorted(fs, key=lambda f: -(f.get("size_m") or 0))[:k]]
+
+    def _route_end(self, t: Task) -> None:
+        r, t.route = t.route, None
+        if r is None:
+            return
+        self._spawn(t, self._route_end_note(t, r))
+
+    async def _route_end_note(self, t: Task, r: dict) -> None:
+        p = self.pose()
+        txt = (f"ROUTE ENDED: {r['done']} of {r['n']} waypoints reached; the dog is at ({p['x']:.1f}, {p['y']:.1f})."
+               + (" Skipped: " + json.dumps(r["skipped"]) + "." if r["skipped"] else "")
+               + " The hub stored a photo every second on the way: frames_at() shows what the dog passed, "
+                 "frames_at(near={x, y}) what it saw around a point.")
+        un = await self._unexplored()
+        if un:  # 12-17 pass: the survey stayed in the back yard; the hammer's side yard was reached with 3 min left
+            txt += (" UNEXPLORED openings on the map (frontiers, biggest first): " + json.dumps(un) + ". The survey "
+                    "is not over while a real one is left (a side yard, a passage, the far end of one): route there next.")
+        elif un is not None:
+            txt += " No unexplored opening left on the map: the survey is complete; go to the close looks."
+        if self.task is not t or self.runner is None or self.runner.done():
+            return
+        t.notes.append([{"type": "text", "text": txt}])
+        log.info("%s", txt[:260])
+        t.wake.set()
+
+    async def _route_next(self, t: Task, gen: int) -> None:
+        """Send the next queued waypoint(s). Runs outside the model loop: every step re-checks that the model has
+        not moved the dog itself meanwhile (route_gen), and the goal is issued under go_lock."""
+        try:
+            while t.queue and t.route is not None and gen == t.route_gen and self.task is t and \
+                    self.runner is not None and not self.runner.done():
+                async with t.go_lock:
+                    if not (t.queue and t.route is not None and gen == t.route_gen):
+                        return
+                    q = t.queue.pop(0)
+                    res = await self._go_to(t, q["x"], q["y"], accept_route=True, _gen=gen)
+                if gen != t.route_gen or t.route is None:
+                    return
+                c, err = self._res(res)
+                if not err and t.drive is not None:
+                    return  # driving: the drive monitor's end (_drive_done) carries on
+                self._route_leg(t, q["x"], q["y"], c, err)
+            if t.route is not None and gen == t.route_gen and not t.queue and t.drive is None:
+                self._route_end(t)
+        except (Cancelled, asyncio.CancelledError):
+            pass
+        except Exception:
+            log.exception("route runner")
+            self._route_clear(t)
+
+    # ---- photo log + the "searched" check -------------------------------------------------------------------
+    def _shot(self, t: Task, fid, lens) -> None:
+        """A deliberate photo (rider_photo / camera_frames): where the lens was and which way it looked."""
+        p = self.pose()
+        if not p:
+            return
+        t.shots.append({"x": p["x"] + detector.CAM_FWD * math.cos(p["yaw"]),
+                        "y": p["y"] + detector.CAM_FWD * math.sin(p["yaw"]), "yaw": p["yaw"], "fid": fid,
+                        "tilt": t.tilt_deg, "lens": lens, "t": time.time()})
+
+    @staticmethod
+    def _side(deg: float) -> str:
+        return ("east", "north-east", "north", "north-west", "west", "south-west", "south",
+                "south-east")[round((deg % 360) / 45) % 8]
+
+    def _views(self, t: Task, x: float, y: float) -> list[dict]:
+        """The deliberate photos that had (x, y) in view from close by: distance and the side they looked from."""
+        out = []
+        for s in t.shots:
+            d = math.hypot(s["x"] - x, s["y"] - y)
+            if d > VIEW_FAR_M:
+                continue
+            off = abs(math.remainder(math.atan2(y - s["y"], x - s["x"]) - s["yaw"], math.tau))
+            if d > 0.6 and off > math.radians(60 if s.get("lens") == "ultrawide" else 40):
+                continue  # not in that photo
+            out.append({"frame": s["fid"], "d": round(d, 2), "nose_down": s["tilt"] >= 10,
+                        "from_deg": round(math.degrees(math.atan2(s["y"] - y, s["x"] - x)))})
+        return out
+
+    async def _searched_check(self, t: Task, name: str, kind: str, x: float, y: float) -> str | None:
+        """None = the photos back "searched"; else why not, and where the next view is."""
+        vs = self._views(t, x, y)
+        if kind == "area":
+            if vs:
+                return None
+            return (f"NOT searched yet: none of your photos (rider_photo / camera_frames) looked at ({x}, {y}) from "
+                    f"within {VIEW_FAR_M} m. Go there and photograph the ground, then mark it.")
+        close = sorted((v for v in vs if v["d"] <= VIEW_NEAR_M), key=lambda v: v["d"])
+
+        def apart(a, b):
+            return abs(math.degrees(math.remainder(math.radians(a["from_deg"] - b["from_deg"]), math.tau)))
+        if any(apart(a, b) >= VIEW_APART_DEG for a in close for b in close):
+            return None
+        if not close:
+            near = min((v["d"] for v in vs), default=None)
+            have = (f"your nearest photo of it was from {near} m" if near is not None else
+                    "no photo of yours had it in view from within 2.5 m")
+            spots = ""
+        else:
+            sides = sorted({self._side(v["from_deg"]) for v in close})
+            have = f"your close photos are all from one side (from the {' / '.join(sides)}, nearest {close[0]['d']} m)"
+            occ = None
+            try:
+                cloud = await self.hub.get_json("/map/cloud?max=80000", 10.0)
+                occ = await asyncio.to_thread(locate.occupancy, cloud, self.hub.grid, locate.WALL_LO)
+            except Exception:
+                log.exception("searched check: map")
+            cand = []
+            for d_deg in (180, 110, -110):
+                a = math.radians(close[0]["from_deg"] + d_deg)
+                px, py = x + 0.9 * math.cos(a), y + 0.9 * math.sin(a)
+                if occ is None or not occ.at(px, py):
+                    cand.append(f"({px:.1f}, {py:.1f}) [from the {self._side(math.degrees(a))}]")
+            spots = (" Spots for the missing view, by the map: " + " or ".join(cand[:2]) + "." if cand else
+                     " The map shows no free spot on the other sides: check with clearance() / gap_check.")
+        return (f"NOT searched yet: '{name}': {have}. An item can be completely hidden on the side you have not "
+                f"seen (behind a wheel, in the gap between the object and a wall). 'searched' needs photos from within "
+                f"{VIEW_NEAR_M} m from two sides at least {VIEW_APART_DEG:.0f} deg apart. For a thing standing at a "
+                "wall those are its two ENDS: set_tight(true), stand close to the wall ~1 m before the object, "
+                "facing along the wall so the lens looks down the gap between wall and object, nudge in until it is "
+                "right beside the lens, rider_photo (lens ultrawide when that close), tilt(15) + rider_photo, "
+                "tilt(0); then the same from the far end." + spots + " Until then keep it 'seen'. If no other side "
+                "can be reached, mark it blocked and say why.")
+
+    async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
+                            y: float | None = None, note: str = "", frame: int | None = None):
+        name = str(name).strip()[:60]
+        if not name:
+            return "name is empty", True
+        if status not in ("seen", "searched", "candidate", "not_it", "found", "blocked"):
+            return "status must be seen, searched, candidate, not_it, found or blocked", True
+        kind = "area" if str(kind).strip().lower() == "area" else "object"
+        old = next((n for n in t.notebook if n["name"].lower() == name.lower()), None)
+        p = self.pose()
+        if x is None or y is None:
+            if old:
+                x, y = old["x"], old["y"]
+            elif status == "searched" and kind == "object":
+                return ("x, y needed: the object's own position (locate on a dog camera frame), not left out: "
+                        "'searched' is checked against the photos you took around that point"), True
+            else:
+                x, y = p["x"], p["y"]
+        x, y = round(float(x), 2), round(float(y), 2)
+        partial = False
+        if status == "searched":
+            why = await self._searched_check(t, name, kind, x, y)
+            if why:
+                k = t.gate[name.lower()] = t.gate.get(name.lower(), 0) + 1
+                if k <= GATE_MAX:
+                    if old is None:  # keep it on the list as still to do
+                        t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
+                                           "note": str(note)[:200], "frame": frame,
+                                           "min": round((time.time() - t.t0) / 60.0, 1)})
+                    return why, True
+                partial = True
+        rec = {"name": name, "kind": kind, "status": status, "x": x, "y": y, "note": str(note)[:200],
+               "frame": frame, "min": round((time.time() - t.t0) / 60.0, 1)}
+        if partial:
+            rec["partial"] = "marked searched without views from two sides"
+        if old:
+            old.update(rec)
+        else:
+            t.notebook.append(rec)
+        out = {"saved": rec, "notebook_size": len(t.notebook)}
+        todo = self._todo(t)
+        if todo:
+            out["objects_not_searched"] = [n["name"] for n in todo][:8]
+        return json.dumps(out)
+
+    def _todo(self, t: Task) -> list:
+        """Objects in the notebook that still need their close looks, nearest first."""
+        p = self.pose() or {"x": 0.0, "y": 0.0}
+        return sorted((n for n in t.notebook if n.get("kind", "object") == "object"
+                       and n["status"] in ("seen", "candidate")),
+                      key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
+
+    async def tool_map_notes(self, t: Task):
+        p = self.pose()
+        rows = sorted(t.notebook, key=lambda n: math.hypot(n["x"] - p["x"], n["y"] - p["y"]))
+        for n in rows:
+            n["dist_m"] = round(math.hypot(n["x"] - p["x"], n["y"] - p["y"]), 1)
+            if n.get("kind", "object") == "object":
+                vs = [v for v in self._views(t, n["x"], n["y"]) if v["d"] <= VIEW_NEAR_M]
+                n["close_views_from"] = sorted({self._side(v["from_deg"]) for v in vs})
+        by = {}
+        for n in rows:
+            by.setdefault(n["status"], []).append(n["name"])
+        return json.dumps({"elapsed_min": round((time.time() - t.t0) / 60.0, 1), "limit_min": t.limit_min,
+                           "by_status": by, "next_close_looks": [n["name"] for n in self._todo(t)][:10],
+                           "unexplored_openings": await self._unexplored(), "notes": rows})
+
+    # ---- stored frames by place (12-17: "scrub through frames at different spots") ---------------------
+    async def tool_frames_at(self, t: Task, near: dict | None = None, n: int = 6, camera: str = "rider-back"):
+        n = max(1, min(8, int(n or 6)))
+        src = "dog" if str(camera or "").strip() == "dog" else "rider-back"
+        recs = [r for r in await self._frames_list(since=t.t0 - 2.0, src=src, limit=1000)
+                if r.get("x") is not None and r.get("frame") is not None and r.get("pose_frame") == "odom"]
+        if not recs:
+            return "no stored frames from this task yet (the hub stores one per second while the dog moves)", True
+        recs.sort(key=lambda r: float(r.get("t") or 0))
+        if isinstance(near, dict) and "x" in near and "y" in near:
+            px, py = float(near["x"]), float(near["y"])
+            rr = max(0.5, min(6.0, float(near.get("r", 3.0))))
+            best = {}
+            for r in recs:
+                d = math.hypot(r["x"] - px, r["y"] - py)
+                if d > rr:
+                    continue
+                off = abs(math.remainder(math.atan2(py - r["y"], px - r["x"]) - float(r.get("yaw") or 0.0), math.tau))
+                if d > 0.8 and off > math.radians(45):
+                    continue  # the point was not in view
+                frm = math.degrees(math.atan2(r["y"] - py, r["x"] - px))
+                k = (round(frm / 45) % 8, 0 if d <= VIEW_NEAR_M else 1)
+                if k not in best or d < best[k][0]:
+                    best[k] = (d, frm, r)
+            if not best:
+                return (f"no stored {src} frame looked at ({px:.1f}, {py:.1f}) from within {rr:.0f} m: the dog has not "
+                        "passed there facing it"), True
+            picked = [(r, f"{d:.1f} m from the point, seen from the {self._side(frm)}")
+                      for d, frm, r in sorted(best.values(), key=lambda v: v[0])[:n]]
+            head = f"Stored {src} frames that had ({px:.1f}, {py:.1f}) in view, nearest first."
+        else:
+            new = [r for r in recs if float(r["t"]) > t.frames_cursor]
+            if not new:
+                return json.dumps({"result": "nothing new: no frame stored since your last frames_at() (the hub "
+                                             "stores one per second only while the dog moves)"})
+            dist = sum(math.hypot(b["x"] - a["x"], b["y"] - a["y"]) for a, b in zip(new, new[1:]))
+            step, keep, last = max(0.8, dist / n), [], None
+            for r in new:
+                if last is None or math.hypot(r["x"] - last["x"], r["y"] - last["y"]) >= step or \
+                        abs(math.remainder(float(r["yaw"]) - float(last["yaw"]), math.tau)) >= math.radians(50):
+                    keep.append(r)
+                    last = r
+            if keep[-1] is not new[-1]:
+                keep.append(new[-1])
+            if len(keep) > n:
+                keep = [keep[round(i * (len(keep) - 1) / (n - 1))] for i in range(n)] if n > 1 else keep[-1:]
+            t.frames_cursor = float(new[-1]["t"])
+            picked = [(r, "") for r in keep]
+            head = (f"Stored {src} frames along the last {dist:.0f} m the dog drove ({len(new)} stored since your "
+                    "last look), oldest first.")
+
+        async def load(r):
+            j = await self.hub.get_bytes(f"/memory/frame/{int(r['frame'])}.jpg", 4.0)
+            return resize_jpeg(j, 768, quality=85) if j else None
+        jpgs = await asyncio.gather(*(load(r) for r, _ in picked))
+        content = [{"type": "text", "text": head + " These are MEMORY frames (1280 px stream frames, not 4K stills): "
+                    "camera_zoom works on them by frame id; confirm anything item-like with a live rider_photo."}]
+        for (r, extra), j in zip(picked, jpgs):
+            if not j:
+                continue
+            fid = int(r["frame"])
+            pose = {"x": float(r["x"]), "y": float(r["y"]), "yaw": float(r.get("yaw") or 0.0)}
+            await self._shown(t, j, pose, live=False, src="memory", fid=fid, taken=float(r["t"]))
+            if src == "rider-back":
+                m = r.get("mount") if isinstance(r.get("mount"), dict) else {}
+                t.frames[fid].update(rider_lens=m.get("lens") if m.get("lens") in RIDER_HFOV else "wide",
+                                     rider_zoom=m.get("zoom") if isinstance(m.get("zoom"), (int, float)) else 1.0)
+            content.append({"type": "text", "text": self._frame_note(t, fid) + f", taken from ({pose['x']:.1f}, "
+                            f"{pose['y']:.1f}) facing {math.degrees(pose['yaw']):.0f} deg" + (f"; {extra}" if extra else "")})
+            content.append(img_block(j))
+        return content
 
     async def tool_places(self, t: Task):
         p = await self.hub.get_json("/memory/places", 5.0)
@@ -2035,11 +2482,12 @@ class Agent:
                 res["frame"], res["zoom_of"] = fid, f["parent"]
                 t.located[fid] = res
             return res, err
-        if f["kind"] == EXT_KIND:
+        rider = f.get("rider_lens")  # a rider phone frame: lens known, taken from the dog's pose
+        if f["kind"] == EXT_KIND and not (rider and f.get("pose")):
             return None, (f"frame {fid} is from the fixed camera '{f.get('name')}', not the dog: locate needs a dog "
                           f"frame. Use the camera event's ground point (camera_events), or send the dog and locate in "
                           f"its own frame")
-        if f["kind"] != "camera":
+        if f["kind"] not in ("camera", EXT_KIND):
             return None, f"frame {fid} is the map image, not a photo: cite the camera frame the object is visible in"
         if f.get("pose") is None:
             return None, f"frame {fid} has no usable pose (taken in an earlier hub run, map not relocalized)"
@@ -2049,7 +2497,15 @@ class Agent:
             return None, "px must be [u, v]: pixel column and row in that frame (u from the left, v from the top)"
         if not (0 <= u <= f["w"]) or (v is not None and not (0 <= v <= f["h"])):
             return None, f"px {px} is outside the {f['w']}x{f['h']} frame"
-        res = locate.locate(f["pose"], u, v, f["w"], f["h"], await self._occ(), rough=rough)
+        hfov = None
+        if rider:  # lens model UNVERIFIED (wide 69 deg, ultrawide 106 deg on the long side): bearing + LiDAR hit only
+            z = max(1.0, float(f.get("rider_zoom") or 1.0))
+            hfov = 2 * math.atan(math.tan(math.radians(RIDER_HFOV.get(rider, 69.0)) / 2) / z)
+        res = locate.locate(f["pose"], u, v, f["w"], f["h"], await self._occ(), rough=rough, hfov=hfov)
+        if res is None and rider:
+            return None, ("no position: nothing in the LiDAR map along that bearing within 8 m. A rider frame gives "
+                          "the position of things the LiDAR sees (bins, pots, furniture, walls); for something low on "
+                          "the ground use a dog camera frame (camera_frames), or the dog's own position")
         if res is None:
             return None, ("no position: the bearing hits nothing in the LiDAR map within 8 m and the pixel is not on "
                           "the floor below the horizon; give px at the object's bottom where it meets the floor")
@@ -2105,6 +2561,16 @@ class Agent:
 
     async def tool_report(self, t: Task, text: str, found=None, frame=None, photos=None):
         text = str(text).strip()
+        todo = self._todo(t)
+        left = None if not t.limit_min else t.limit_min * 60.0 - (time.time() - t.t0)
+        missing = not t.tagged or re.search(r"not found|n't find|could not find|couldn't find|missing|no sign of", text, re.I)
+        if todo and missing and (left is None or left > 90) and not t.__dict__.get("_todo_nag") and not self.plan_only():
+            t.__dict__["_todo_nag"] = True  # once: 12-17 runs reported "not found" with the bins never looked behind
+            return (f"not reported yet: {len(todo)} object(s) in your notebook still have no close look from two "
+                    f"sides ({', '.join(n['name'] for n in todo[:6])})"
+                    + (f" and {left / 60.0:.1f} min are left" if left is not None else "")
+                    + ". If an item is still missing, it is behind or beside one of them: go and do those close "
+                      "looks, nearest first. If every item is found and tagged, call report again."), True
         saved = await self._save_evidence(t, photos)
         s = t.stuck
         if s is not None and not (s["look"] and s["move"]) and not s["nagged"] and not self.plan_only():
@@ -2126,7 +2592,7 @@ class Agent:
                 return "found.frame must be an integer frame id", True
             f = t.frames.get(fid)
             root = t.frames.get(f.get("parent")) if f is not None and f["kind"] == "zoom" else f
-            if root is not None and root.get("kind") == EXT_KIND:
+            if root is not None and root.get("kind") == EXT_KIND and not root.get("rider_lens"):
                 return await self._ext_found(t, text, fid, f, found)
             if f is not None and f["kind"] in ("camera", "zoom") and not f["live"]:
                 return await self._memory_claim(t, fid, found.get("px"), rough)
@@ -2344,7 +2810,11 @@ class Agent:
         if not d.get("ok"):
             err = str(d.get("error") or "no photo")
             if "lens" in err:  # 12-12: "this phone has no tele lens" twice; the call was wasted both times
-                err += ". Use rider_photo() (default lens) and camera_zoom on the 4K still, or rider_zoom for far detail."
+                return err + ". Use rider_photo() (default lens) and camera_zoom on the 4K still for far detail.", True
+            c = await self.tool_camera_frames(t)  # the phone is not answering: do not lose the look
+            if isinstance(c, list):
+                return [{"type": "text", "text": f"rider phone: {err} (it drops off Wi-Fi at times and comes back by "
+                         "itself). The dog's own camera instead, same view, less sharp:"}] + c
             return err, True
         full = await self.hub.get_bytes(d["url"], 15.0)
         if not full:
@@ -2356,6 +2826,10 @@ class Agent:
                    {"id": "rider", "name": "rider phone"})
         fid, view = await self._ext_shown(t, full, cam, src="rider_photo")
         info = {"frame_id": fid, "camera": cam.get("id"), "lens": d.get("lens"), "w": d.get("w"), "h": d.get("h")}
+        if pos == "back":
+            self._shot(t, fid, d.get("lens"))
+            if d.get("lens") in RIDER_HFOV:  # locate works on it: bearing from the lens model, range from the LiDAR
+                t.frames[fid].update(pose=self.pose(), rider_lens=d.get("lens"))
         if d.get("depth_m") is not None:
             info["depth_center_m"] = d["depth_m"]
         return [img_block(view), {"type": "text", "text": self._frame_note(t, fid) + " rider phone 4K still "
@@ -2541,6 +3015,16 @@ def _append(res, text: str):
     return res + "\n" + text
 
 
+def _deadline_min(text: str) -> float | None:
+    m = re.search(r"you have (\d+(?:\.\d+)?) min", text or "", re.I)
+    return float(m.group(1)) if m else None
+
+
+def _mmss(s: float) -> str:
+    s = int(round(s))
+    return f"{s // 60}:{s % 60:02d}"
+
+
 def _app_fid(fid):
     """Frame id for the app: memory ids only (local negative ids have no /memory/frame URL)."""
     return fid if isinstance(fid, int) and fid > 0 else None
@@ -2631,8 +3115,16 @@ def _route_out(rc: dict) -> dict:
         {"legs": [{"x": g["x"], "y": g["y"], "why": g["why"]} for g in rc["legs"][:8]]}
 
 
-def _cost(u: dict) -> float:
-    return sum(PRICE[k] * (u.get(k) or 0) for k in PRICE) / 1e6
+GET_CLOSE = ("The planner stays ~1 m off obstacles and will not drive into a gap next to a bin or wall. To get closer "
+             "or behind it: set_tight(true), line up PARALLEL to the wall (~0.5 m out, wall beside the dog, facing "
+             "along the wall straight at the object, object centered), then close in with short forward nudges "
+             "(left_m only to re-centre), a rider_photo after each; the LiDAR brake stops the dog safely. Don't just "
+             "take the photo from here and leave.")
+
+
+def _cost(u: dict, model: str | None = None) -> float:
+    p = PRICES.get(model or "", PRICE)
+    return sum(p[k] * (u.get(k) or 0) for k in p) / 1e6
 
 
 WIDE_RE = re.compile(r"at most ([0-9.]+) m wide")

@@ -368,8 +368,17 @@ class Hub:
                 "restarts": w.restarts, "url": f"http://127.0.0.1:{w.watch_port}/",
                 "cameras": sum(1 for c in self.cameras.cams.values() if c.id.startswith("watch-"))}
 
+    def rider_battery_pct(self):
+        """The rider phone's battery (first rider with a reading), 0..100, None without a phone."""
+        for r in self.rider.summary():
+            b = (r.get("status") or {}).get("battery")
+            if isinstance(b, (int, float)) and b >= 0:
+                return round(b * 100)
+        return None
+
     def health(self) -> dict:
         return {
+            "rider_battery_pct": self.rider_battery_pct(),
             "watch": self.watch_summary(),
             "link": self.link_ok(),
             "dog_ip": getattr(self.link, "ip", None),

@@ -18,6 +18,7 @@ body_height.
 - Rotation in place is never limited.
 """
 import math
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -53,6 +54,9 @@ class BrakeInfo:
         # was only slowing it (rear free 0.95 m, ramp 0.91, reverse cap 0.25 m/s). `stopped` is the real stop.
         return {"active": self.active, "nearest_m": None if self.nearest_m is None else round(self.nearest_m, 2),
                 "dir": self.dir, "factor": round(self.factor, 3), "stopped": self.stopped}
+
+
+CREEP_V = float(os.environ.get("GO2HUB_BRAKE_CREEP_V", "0.1"))  # m/s: slowest the brake commands before the stop distance
 
 
 def ramp(d: float, stop: float) -> float:
@@ -197,6 +201,11 @@ class Brake:
             if direction != "unknown":
                 direction = "stale"
         out = v * k
+        if 0.0 < k < 1.0 and v >= CREEP_V and out < CREEP_V:
+            # heelbench 12-15: in Tight the ramp cut a 0.2 m/s nudge to ~0.05 m/s near the bins; the Go2 does not
+            # step at that speed, so it stalled 0.3-0.4 m out and the nudge read it as a brake stop (8 nudges, no
+            # way through). Creep at a speed it really walks at until the stop distance (k = 0) stops it.
+            out = CREEP_V
         if out > cap:
             out = cap
         f = out / v

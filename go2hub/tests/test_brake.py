@@ -345,3 +345,16 @@ def test_live_garage_capture():
     kept = np.array(kept)
     assert (kept > 0.99).mean() > 0.97, (kept < 0.99).sum()
     assert stopped_close and max(stopped_close) == 0.0
+
+
+def test_creeps_at_walking_speed_until_the_stop_distance():
+    """heelbench 12-15: a 0.2 m/s nudge ramped to ~0.05 m/s near the bins; the Go2 does not step that slowly, so it
+    stalled short of the stop distance. Between stop and full: at least CREEP_V; at the stop distance: 0."""
+    from go2hub.brake import CREEP_V
+    near = STOP_M + 0.15 * (FULL_M - STOP_M)  # ramp ~0.15 -> 0.03 m/s without the floor
+    b = brake_with(np.vstack((around(), wall_x(HALF_LEN + CLEAR + near))))
+    (vx, _, _), info = lim(b, (0.2, 0, 0))
+    assert vx == pytest.approx(CREEP_V, abs=0.01) and info.active and not info.stopped
+    b = brake_with(np.vstack((around(), wall_x(HALF_LEN + CLEAR + STOP_M * 0.5))))
+    (vx, _, _), info = lim(b, (0.2, 0, 0))
+    assert vx == 0.0

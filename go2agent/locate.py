@@ -102,9 +102,9 @@ def occupancy(cloud: dict | None, grid: dict | None = None, h_lo: float | None =
     return Occ(occ, RES, ox, oy)
 
 
-def bearing(u: float, W: int) -> float:
-    """Radians, + = left of the optical axis (pixel u from the left edge)."""
-    fx = (W / 2) / math.tan(HFOV / 2)
+def bearing(u: float, W: int, hfov: float | None = None) -> float:
+    """Radians, + = left of the optical axis (pixel u from the left edge). hfov (radians): another lens than the dog's."""
+    fx = (W / 2) / math.tan((hfov or HFOV) / 2)
     return math.atan2(W / 2 - u, fx)
 
 
@@ -120,15 +120,16 @@ def ground_range(u: float, v: float, W: int, H: int) -> float | None:
 
 
 def locate(pose: dict, u: float, v: float | None, W: int, H: int, occ: Occ | None,
-           rough: tuple | None = None) -> dict | None:
+           rough: tuple | None = None, hfov: float | None = None) -> dict | None:
     """Odom position of the object at pixel (u, v) of a frame taken from `pose` {x, y, yaw}.
     -> {x, y, src, range_m, bearing_deg, cam: [x, y], lidar_m, ground_m} or None (no estimate at all)."""
     yaw = float(pose["yaw"])
     cx, cy = float(pose["x"]) + CAM_FWD * math.cos(yaw), float(pose["y"]) + CAM_FWD * math.sin(yaw)
-    b = bearing(float(u), W)
+    b = bearing(float(u), W, hfov)
     a = yaw + b
     r_l = occ.cast(cx, cy, a) if occ is not None else None
-    r_g = ground_range(float(u), float(v), W, H) if v is not None else None
+    # another lens (the rider phone): only the bearing is modelled, so the LiDAR hit along it is the position
+    r_g = ground_range(float(u), float(v), W, H) if v is not None and hfov is None else None
     if r_l is not None and (r_g is None or r_g >= r_l - GROUND_SHORTER):
         r, src = r_l + occ.res / 2, "lidar"  # the cell's centre, not its near edge
     elif r_g is not None:

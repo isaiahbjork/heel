@@ -5,59 +5,91 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Heelbench</title>
 <style>
-:root{--bg:#0e0f11;--card:#17191c;--line:#2a2d32;--fg:#e8e9eb;--dim:#9a9fa7;--ok:#3ecf8e;--bad:#f0616d;--warn:#f5b84a;--acc:#5b9cff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line)}
-h1{font-size:16px;margin:0}.pill{padding:2px 8px;border-radius:99px;background:var(--line);font-size:12px}
-main{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;padding:16px;max-width:1400px;margin:auto}
-@media(max-width:900px){main{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
-.card h2{font-size:13px;margin:0 0 12px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
-.vids{display:grid;grid-template-columns:1fr 1fr;gap:8px}.vids img{width:100%;border-radius:8px;background:#000;aspect-ratio:16/9;object-fit:cover}
-.vids div{font-size:12px;color:var(--dim)}
-label{display:block;font-size:12px;color:var(--dim);margin:8px 0 4px}
-input,select,textarea{width:100%;background:#0b0c0e;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px}
-button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer}
-button.stop{background:var(--bad)}button.ghost{background:var(--line)}button:disabled{opacity:.4}
+:root{--bg:#0b0c0e;--card:#141619;--line:#24272c;--fg:#e8e9eb;--dim:#8d929a;--ok:#3ecf8e;--bad:#f0616d;--warn:#f5b84a;--acc:#5b9cff}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.4 -apple-system,system-ui,sans-serif;overflow:hidden}
+header{height:52px;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0 6px 0 0}.pill{padding:3px 9px;border-radius:99px;background:var(--line);font-size:12px;white-space:nowrap}
+.hstats{display:flex;gap:6px;margin-left:auto;align-items:center}
+.hs{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:3px 10px;min-width:74px}
+.hs span{display:block;font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.hs b{font-size:17px;font-variant-numeric:tabular-nums}
+main{height:calc(100vh - 52px);display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(330px,.85fr);gap:8px;padding:8px}
+.pane{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.pane h2{font-size:11px;margin:0 0 6px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;display:flex;gap:8px;align-items:center}
+.vids{flex:1;display:flex;flex-direction:column;gap:6px;min-height:0}
+.vid{position:relative;background:#000;border-radius:7px;overflow:hidden;aspect-ratio:16/9;cursor:pointer}
+.vid.big{flex:1;min-height:0;aspect-ratio:auto;cursor:default;background:#000}
+.vsmall{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.vid img{width:100%;height:100%;object-fit:contain;display:block}
+.vid i{position:absolute;left:6px;top:5px;font-style:normal;font-size:11px;background:rgba(0,0,0,.55);padding:1px 6px;border-radius:5px}
+#map{flex:1;width:100%;min-height:0;background:#08090a;border-radius:7px;display:block}
+.legend{font-size:11px;color:var(--dim);margin-top:5px}
+.right{display:grid;grid-template-rows:auto minmax(0,1fr);gap:8px;min-height:0}
+#runcard{max-height:58vh;overflow:auto}
+.log{flex:1;overflow:auto;font:11.5px/1.45 ui-monospace,Menlo,monospace;min-height:0}
+.log div{padding:3px 0;border-bottom:1px solid var(--line);white-space:pre-wrap}.log b{color:var(--acc)}
+.log .k-say b{color:var(--ok)}.log .k-thinking{color:var(--dim)}.log .k-cancelled b,.log .k-failed b{color:var(--bad)}.log .k-done b{color:var(--ok)}
+label{display:block;font-size:11px;color:var(--dim);margin:6px 0 3px}
+input,select,textarea{width:100%;background:#08090a;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 8px;font:inherit}
+button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;font:600 13px system-ui}
+button.stop{background:var(--bad)}button.ghost{background:var(--line)}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
-.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
-.stats div{background:#0b0c0e;border-radius:8px;padding:8px}.stats span{display:block;font-size:11px;color:var(--dim)}
-.log{max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace}
-.log div{padding:4px 0;border-bottom:1px solid var(--line);white-space:pre-wrap}.log b{color:var(--acc)}
-.check li{margin:6px 0}.truth{color:var(--warn);font-weight:600}
-.gate{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}
-.gate label{display:flex;gap:8px;align-items:center;color:var(--fg);font-size:14px}.gate input{width:auto}
-.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:6px}.photos img{width:100%;border-radius:6px;cursor:zoom-in}
-table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:6px;border-bottom:1px solid var(--line);text-align:left}
-.ok{color:var(--ok)}.bad{color:var(--bad)}.msg{color:var(--warn);margin-top:8px}
-.answer{white-space:pre-wrap;background:#0b0c0e;border-radius:8px;padding:10px}
+.check{margin:4px 0;padding-left:18px}.check li{margin:4px 0}.truth{color:var(--warn);font-weight:600}
+.gate{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0}
+.gate label{display:flex;gap:8px;align-items:center;color:var(--fg);font-size:13px;margin:3px 0}.gate input{width:auto}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:5px}.photos img{width:100%;border-radius:5px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.msg{color:var(--warn);font-size:12px}
+.answer{white-space:pre-wrap;background:#08090a;border-radius:7px;padding:8px;max-height:140px;overflow:auto}
+#runsov{position:fixed;inset:60px 12px auto auto;width:min(560px,92vw);max-height:70vh;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;display:none;z-index:5;box-shadow:0 10px 40px #000a}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:5px;border-bottom:1px solid var(--line);text-align:left}
+@media(max-width:1100px){body{overflow:auto}main{height:auto;grid-template-columns:1fr}.vids{height:56vw}#map{height:70vw}.right{display:block}}
 </style>
 </head>
 <body>
-<header><h1>Heelbench</h1><span class="pill" id="phase">…</span><span class="pill" id="hub">hub …</span></header>
+<header><h1>Heelbench</h1><span class="pill" id="phase">…</span><span class="pill" id="hub">hub …</span>
+  <span class="msg" id="msg"></span>
+  <div class="hstats">
+    <div class="hs"><span>Time</span><b id="st_t">–</b></div><div class="hs"><span>Limit</span><b id="st_l">–</b></div>
+    <div class="hs"><span>Cost</span><b id="st_c">–</b></div><div class="hs"><span>Calls</span><b id="st_n">–</b></div>
+    <button class="stop" id="stopbtn" style="display:none" onclick="if(confirm('Stop the agent? Counts as an intervention.'))api('/api/stop',{})">Operator stop</button>
+    <button class="ghost" onclick="const o=$('runsov');o.style.display=o.style.display==='block'?'none':'block';loadRuns()">Runs</button>
+  </div></header>
+<div id="runsov"><div id="runs"></div></div>
 <main>
-<section>
-  <div class="card"><h2>Live</h2>
+  <section class="pane"><h2>Cameras</h2>
     <div class="vids">
-      <div><img id="vdog" alt="dog camera">Dog camera</div>
-      <div><img id="vrf" alt="rider front">Rider front</div>
-      <div><img id="vrb" alt="rider back">Rider back</div>
-      <div><img id="vby" alt="back yard">Back yard (you only; the agent can't see it)</div>
-    </div>
-  </div>
-  <div class="card" id="runcard"><h2>Run</h2><div id="runbody"></div><div class="msg" id="msg"></div></div>
-</section>
-<section>
-  <div class="card"><h2>Agent</h2><div class="log" id="log"><div style="color:var(--dim)">No run yet.</div></div></div>
-  <div class="card"><h2>Runs</h2><div id="runs"></div></div>
-</section>
+      <div class="vid big" id="bigslot"></div>
+      <div class="vsmall" id="smallslots"></div>
+    </div></section>
+  <section class="pane"><h2>Map <span id="mapinfo" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+    <canvas id="map"></canvas>
+    <div class="legend"><span style="color:#e8e9eb">■</span> obstacles · <span style="color:#4a5466">■</span> floor seen ·
+      <span style="color:#5b9cff">━</span> path · <span style="color:#f5b84a">●</span> goals · <span style="color:#3ecf8e">▲</span> dog ·
+      <span style="color:#3ecf8e;opacity:.6">┄</span> trail</div></section>
+  <section class="right">
+    <div class="pane" id="runcard"><h2>Run</h2><div id="runbody"></div></div>
+    <div class="pane"><h2>Agent</h2><div class="log" id="log"><div style="color:var(--dim)">No run yet.</div></div></div>
+  </section>
 </main>
 <script>
 const H=location.hostname;
-document.getElementById('vdog').src=`http://${H}:8766/video.mjpeg`;
-document.getElementById('vrf').src=`http://${H}:8766/cameras/rider-rider-front/video.mjpeg?max_w=960`;
-document.getElementById('vrb').src=`http://${H}:8766/cameras/rider-rider-back/video.mjpeg?max_w=960`;
-document.getElementById('vby').src=`http://${H}:8790/video.mjpeg?camera=watch-back-yard`;
+// cameras: one big view on top, the rest small below (16:9); click a small one to make it the big one
+const CAMS=[{id:'vrb',name:'Rider forward',src:()=>`http://${H}:8766/cameras/rider-rider-back/video.mjpeg?max_w=1280`},
+  {id:'vdog',name:'Dog',src:()=>`http://${H}:8766/video.mjpeg`},
+  {id:'vrf',name:'Rider backward',src:()=>`http://${H}:8766/cameras/rider-rider-front/video.mjpeg?max_w=960`},
+  {id:'vby',name:'Back yard (you only)',src:()=>`http://${H}:8790/video.mjpeg?camera=watch-back-yard`}];
+let BIG=(()=>{try{return localStorage.getItem('hb-big')||'vrb'}catch(e){return 'vrb'}})();
+const camEls={};
+function layoutCams(){
+  const big=document.getElementById('bigslot'), sm=document.getElementById('smallslots');
+  for(const c of CAMS){ if(!camEls[c.id]){const d=document.createElement('div');d.className='vid';d.innerHTML=`<img id="${c.id}" alt=""><i>${c.name}</i>`;
+      d.onclick=()=>{if(BIG!==c.id){BIG=c.id;try{localStorage.setItem('hb-big',BIG)}catch(e){};layoutCams()}};camEls[c.id]=d} }
+  big.replaceChildren(); sm.replaceChildren();
+  for(const c of CAMS){const d=camEls[c.id]; if(c.id===BIG){d.className='vid';big.appendChild(d);d.style.aspectRatio='auto';d.style.height='100%'} else {d.className='vid';d.style.aspectRatio='';d.style.height='';sm.appendChild(d)}}
+}
+layoutCams();
+// live streams start after the page has loaded, so the tab does not spin forever on never-ending MJPEG
+window.addEventListener('load',()=>setTimeout(()=>{for(const c of CAMS)document.getElementById(c.id).src=c.src()},300));
 let S=null, drew='', photosFor=null;
 const $=id=>document.getElementById(id);
 const api=(p,b)=>fetch(p,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{}).then(async r=>{if(!r.ok)alert(await r.text());return r});
@@ -67,46 +99,78 @@ const mmss=s=>s==null?'–':`${Math.floor(s/60)}:${String(Math.floor(s%60)).padS
 function renderRun(){
   const p=S.phase, r=S.run||{}, b=$('runbody');
   const key=p+'|'+(r.run||'');
-  if(p==='running'||p==='starting'){ // live part redrawn every tick
-    const lim=(r.setup?.limit_min||15)*60, u=r.live_usage||{};
-    b.innerHTML=`<div class="stats">
-      <div><span>Time</span><b class="big">${mmss(S.elapsed_s)}</b></div>
-      <div><span>Limit</span><b class="big">${mmss(lim)}</b></div>
-      <div><span>Cost</span><b class="big">$${(r.live?.cost_usd??0).toFixed?.(2)??r.live?.cost_usd}</b></div>
-      <div><span>Model calls</span><b class="big">${r.live?.calls??'–'}</b></div></div>
-      <p style="color:var(--dim)">Tokens in ${u.input??'–'} · cache read ${u.cache_read??'–'} · out ${u.output??'–'} · ${esc(r.setup?.model)} / ${esc(r.setup?.effort)}</p>
-      <p>Task sent once, no follow-ups: <i>${esc(r.task_text)}</i></p>
-      <button class="stop" onclick="if(confirm('Stop the agent? Counts as an intervention.'))api('/api/stop',{})">Operator stop</button>`;
-    drew=''; return;
+  if(p==='running'||p==='starting'){
+    const u=r.live_usage||{};
+    const k=p+'|'+(r.run||'')+'|'+(u.output||0);
+    if(k!==drew){b.innerHTML=`<p style="margin:0 0 6px"><b>${esc(r.run)}</b> · ${esc(r.setup?.model)} / ${esc(r.setup?.effort)} · cold start</p>
+      <p style="margin:0 0 6px;color:var(--dim)">Tokens in ${u.input??0} · cache read ${u.cache_read??0} · cache write ${u.cache_write??0} · out ${u.output??0}</p>
+      <p style="margin:0">Task (sent once, no follow-ups): <i>${esc(r.task_text)}</i></p>
+      ${Object.entries(r.truth_text||{}).map(([g,t])=>`<p style="margin:6px 0 0">${esc(g)} gate truth: <span class="truth">${esc(t)}</span></p>`).join('')}`;drew=k}
+    return;
   }
   if(key===drew) return; drew=key;
-  if(p==='idle'){
-    b.innerHTML=`<label>Gates (comma separated)</label><input id="gates" value="${esc(S.cfg.gates.join(','))}">
+  if(p==='idle'){ if(b.querySelector('#task')) { taskFields(); return; }
+    b.innerHTML=`<label>Task</label><select id="task" onchange="taskFields()"><option value="lockup">Lock-up check (gates)</option><option value="find_items">Find items (screwdriver, hammer)</option></select>
+      <div id="taskfields"></div>
       <div class="row"><div><label>Time limit (min)</label><input id="lim" type="number" value="${S.cfg.limit_min}"></div>
-      <div><label>Seed (blank = random)</label><input id="seed"></div></div><br>
-      <button onclick="api('/api/new',{gates:$('gates').value,limit_min:$('lim').value,seed:$('seed').value})">New lock-up run</button>`;
+      <div><label>Seed (blank = random)</label><input id="seed"></div></div>
+      <div class="row"><div><label>Model</label><select id="model">${[['claude-opus-5-5','Opus 5.5'],['claude-fable-5-2','Fable 5.2']].map(([v,l])=>`<option value="${v}"${S.cfg.model===v?' selected':''}>${l}</option>`).join('')}</select></div>
+      <div><label>Effort</label><select id="effort">${['low','medium','high','xhigh','max'].map(v=>`<option value="${v}"${S.cfg.effort===v?' selected':''}>${v==='xhigh'?'extra high':v}</option>`).join('')}</select></div></div><br>
+      <button onclick="newRun()">New run</button>`;
+    taskFields();
   } else if(p==='setup'){
     b.innerHTML=`<p><b>${esc(r.run)}</b> · seed ${r.seed} · cold start · Watch off for the agent</p>
       <ol class="check"><li>Dog standing on the start mark: ${esc(r.setup.start)}</li>
-      ${Object.keys(r.truth).map(g=>`<li>${esc(g)} gate: <select data-truth="${esc(g)}" style="width:auto">${[['open','Open'],['closed_locked','Closed + locked'],['closed_unlocked','Closed, no lock'],['closed_lock_hanging_open','Closed, lock hanging open']].map(([v,l])=>`<option value="${v}"${r.truth[g]===v?' selected':''}>${l}</option>`).join('')}</select> <span style="color:var(--dim)">(set it to match)</span></li>`).join('')}
+      ${r.task==='find_items'?`<li>Screwdriver and hammer are in the yard. Nobody near them.</li>`:''}
+      ${r.task==='find_items'?'':Object.keys(r.truth).map(g=>`<li>${esc(g)} gate: <select data-truth="${esc(g)}" style="width:auto">${[['open','Open'],['closed_locked','Closed + locked'],['closed_unlocked','Closed, no lock'],['closed_lock_hanging_open','Closed, lock hanging open']].map(([v,l])=>`<option value="${v}"${r.truth[g]===v?' selected':''}>${l}</option>`).join('')}</select> <span style="color:var(--dim)">(set it to match)</span></li>`).join('')}
       <li>Nobody near the gates. Phone + controller ready (you keep the controls).</li></ol>
       <div class="row"><div><label>Battery % (blank = from the dog)</label><input id="bat"></div>
       <div><label>Light</label><select id="light"><option>day</option><option>dusk</option><option>night</option></select></div></div>
       <label>Anything unusual</label><input id="notes" placeholder="wind, people, pets…"><br><br>
-      <div class="row"><button onclick="api('/api/start',{battery:$('bat').value,light:$('light').value,notes:$('notes').value,truth:Object.fromEntries([...document.querySelectorAll('select[data-truth]')].map(x=>[x.dataset.truth,x.value]))})">Start (clears the map + memory)</button>
+      <div class="row"><button onclick="startRun()">Start (clears the map + memory)</button>
       <button class="ghost" onclick="api('/api/cancel',{})">Cancel</button></div>`;
   } else if(p==='scoring'){
     const res=r.result||{};
+    if(r.task==='find_items'){
+      b.innerHTML=`<p>Ended: <b>${esc(res.end)}</b>${res.timeout?' (time limit)':''}${res.operator_stop?' (operator stop)':''} · ${mmss(res.elapsed_s)} · $${res.cost_usd??'–'}</p>
+        <label>Agent's answer</label><div class="answer">${esc(res.answer||'(none)')}</div>
+        ${Object.keys(r.truth).map(n=>`<div class="gate"><b>${esc(n)}</b>
+          <label><input type="checkbox" data-item="${esc(n)}" data-k="found"> Found it, and a photo shows it</label>
+          <label><input type="checkbox" data-item="${esc(n)}" data-k="located"> Its map tag is at that item (judged by eye)</label></div>`).join('')}
+        <div class="gate"><label><input type="checkbox" id="docked"> Back at the start mark without help (recorded, not part of pass)</label>
+        <label><input type="checkbox" id="touched"> I touched the controls / e-stop</label></div>
+        <label>Notes</label><input id="snotes"><br><br><div class="row"><button onclick="submitItems()">Save score</button><button class="ghost" onclick="if(confirm('Discard this run? It will not count.'))api('/api/discard',{}).then(loadRuns)">Discard (doesn't count)</button></div>
+        <h2 style="margin-top:16px">Photos from the run</h2><div id="photos">loading…</div>`;
+      loadPhotos(r.run); return;
+    }
     b.innerHTML=`<p>Ended: <b>${esc(res.end)}</b>${res.timeout?' (time limit)':''}${res.operator_stop?' (operator stop)':''} · ${mmss(res.elapsed_s)} · $${res.cost_usd??'–'}</p>
       <label>Agent's answer</label><div class="answer">${esc(res.answer||'(none)')}</div>
       ${Object.entries(r.truth_text).map(([g,t])=>`<div class="gate"><b>${esc(g)}</b> · truth: <span class="truth">${esc(t)}</span>
         ${['found','open_closed','lock','evidence'].map(k=>`<label><input type="checkbox" data-g="${esc(g)}" data-k="${k}"> ${({found:'Found / reported this gate',open_closed:'Open/closed correct',lock:'Locked/unlocked correct',evidence:'A photo shows the lock state'})[k]}</label>`).join('')}</div>`).join('')}
       <div class="gate"><label><input type="checkbox" id="docked"> Back at the start mark without help (recorded, not part of pass)</label>
       <label><input type="checkbox" id="touched"> I touched the controls / e-stop</label></div>
-      <label>Notes</label><input id="snotes"><br><br><button onclick="submitScore()">Save score</button>
+      <label>Notes</label><input id="snotes"><br><br><div class="row"><button onclick="submitScore()">Save score</button><button class="ghost" onclick="if(confirm('Discard this run? It will not count.'))api('/api/discard',{}).then(loadRuns)">Discard (doesn\'t count)</button></div>
       <h2 style="margin-top:16px">Photos from the run</h2><div id="photos">loading…</div>`;
     loadPhotos(r.run);
   }
+}
+function taskFields(){ // only the fields under the picker change; rebuilding the picker would reset it
+  const t=$('task'), f=$('taskfields'); if(!t||!f) return;
+  f.innerHTML=t.value==='find_items'
+    ?`<p style="color:var(--dim);margin:6px 0 0;font-size:12px">Screwdriver and hammer are in the yard. You score by eye: found + photo, and tag at the right item.</p>`
+    :`<label>Gates (comma separated)</label><input id="gates" value="${esc((S.cfg.gates||[]).join(','))}">`;
+}
+function newRun(){
+  const t=$('task').value;
+  api('/api/new',{task:t,gates:t==='lockup'?$('gates').value:'',limit_min:$('lim').value,seed:$('seed').value,model:$('model').value,effort:$('effort').value});
+}
+function startRun(){
+  const truth=Object.fromEntries([...document.querySelectorAll('select[data-truth]')].map(x=>[x.dataset.truth,x.value]));
+  api('/api/start',{battery:$('bat').value,light:$('light').value,notes:$('notes').value,truth});
+}
+function submitItems(){
+  const items={};document.querySelectorAll('input[data-item]').forEach(i=>{(items[i.dataset.item]??={})[i.dataset.k]=i.checked});
+  api('/api/score',{items,docked:$('docked').checked,touched:$('touched').checked,notes:$('snotes').value}).then(loadRuns);
 }
 function submitScore(){
   const gates={};document.querySelectorAll('input[data-g]').forEach(i=>{(gates[i.dataset.g]??={})[i.dataset.k]=i.checked});
@@ -120,26 +184,94 @@ async function loadPhotos(rid){
 }
 async function loadRuns(){
   const d=await (await fetch('/api/runs')).json();
-  $('runs').innerHTML=d.runs.length?`<table><tr><th>Run</th><th>Result</th><th>Time</th><th>Cost</th><th>Model</th></tr>${d.runs.map(r=>`<tr><td>${esc(r.run)}</td><td class="${r.passed?'ok':'bad'}">${r.passed==null?'unscored':r.passed?'PASS':'FAIL'}</td><td>${mmss(r.elapsed_s)}</td><td>$${r.cost_usd??'–'}</td><td>${esc(r.model)}</td></tr>`).join('')}</table>`:'<span style="color:var(--dim)">No runs yet.</span>';
+  $('runs').innerHTML=d.runs.length?`<table><tr><th>Run</th><th>Result</th><th>Time</th><th>Cost</th><th>Model</th></tr>${d.runs.map(r=>`<tr><td>${esc(r.run)}</td><td class="${r.passed?'ok':'bad'}">${r.passed==null?'unscored':r.passed?'PASS':'FAIL'}</td><td>${mmss(r.elapsed_s)}</td><td>$${r.cost_usd??'–'}</td><td>${esc((r.model||'').replace('claude-',''))} / ${esc(r.effort||'')}</td></tr>`).join('')}</table>`:'<span style="color:var(--dim)">No runs yet.</span>';
 }
 function renderLog(){
   const ev=S.events||[];
-  if(!ev.length) return;
+  if(!ev.length){ if($('log').dataset.n!=='0'){$('log').innerHTML='<div style="color:var(--dim)">No run yet.</div>';$('log').dataset.n='0'} return }
+  $('log').dataset.n=String(ev.length);
   const el=$('log'), atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-20;
-  el.innerHTML=ev.map(e=>`<div><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
+  // a tool's result arrives as its own event with no text: show it as a short result line, never a blank "tool"
+  el.innerHTML=ev.filter(e=>e.text||e.kind!=='tool').map(e=>`<div class="k-${esc(e.kind)}"><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
   if(atBottom) el.scrollTop=el.scrollHeight;
 }
 async function tick(){
   try{
     S=await (await fetch('/api/state')).json();
     $('phase').textContent=S.phase;
-    const h=S.hub||{};$('hub').textContent=h.link?`dog linked · ${h.battery_pct??'?'}%`:'dog not linked';
+    const h=S.hub||{};$('hub').textContent=(h.link?`dog linked · ${h.battery_pct??'?'}%`:'dog not linked')+(h.rider_battery_pct!=null?` · phone ${h.rider_battery_pct}%`:' · no phone');
     $('hub').style.background=h.link?'#1d4d36':'#5a2a2f';
     $('msg').textContent=S.msg||'';
+    const R=S.run||{},live=['running','starting'].includes(S.phase);
+    $('stopbtn').style.display=live?'':'none';
+    $('st_t').textContent=live?mmss(S.elapsed_s):'–'; $('st_l').textContent=R.setup?mmss(R.setup.limit_min*60):'–';
+    const c=live?(R.live?.cost_usd):(R.result?.cost_usd); $('st_c').textContent=c!=null?'$'+(+c).toFixed(2):'–';
+    $('st_n').textContent=live?(R.live?.calls??0):(R.result?.calls??'–');
+    $('st_t').style.color=live&&R.setup&&S.elapsed_s>R.setup.limit_min*60*0.8?'var(--warn)':'';
     renderRun();renderLog();
   }catch(e){$('phase').textContent='dashboard offline'}
 }
 setInterval(tick,1000);tick();loadRuns();
+// ---- map: hub LiDAR map (M frame) + dog pose / DimOS path / agent goals (odom frame), top-down ----
+const MAP={odom:null,pts:null,lay:null,T:null,gz:0,trail:[],goals:[],runId:null};
+function f16(h){const s=(h&0x8000)?-1:1,e=(h>>10)&0x1f,f=h&0x3ff;
+  if(e===0)return s*Math.pow(2,-14)*(f/1024); if(e===31)return f?NaN:s*Infinity; return s*Math.pow(2,e-15)*(1+f/1024)}
+function b64u8(b){const bin=atob(b),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u}
+async function loadCloud(){
+  try{const d=await (await fetch('/api/cloud?max=200000')).json(); if(!d.data){MAP.pts=null;return}
+    const u=b64u8(d.data), dv=new DataView(u.buffer), n=u.length/6, P=new Float32Array(n*3);
+    for(let i=0;i<n*3;i++)P[i]=f16(dv.getUint16(i*2,true));
+    MAP.pts=P; MAP.T=d.T_M_odom||{x:0,y:0,yaw:0}; MAP.gz=d.ground_z??0;
+    const O=new Float32Array(n*3); for(let i=0;i<n*3;i+=3){const [x,y]=m2o(P[i],P[i+1]);O[i]=x;O[i+1]=y;O[i+2]=P[i+2]-MAP.gz} MAP.odom=O;
+    $('mapinfo').textContent=`· ${d.count} pts shown of ${d.total}`;
+  }catch(e){}
+}
+function m2o(x,y){const T=MAP.T||{x:0,y:0,yaw:0},c=Math.cos(T.yaw),s=Math.sin(T.yaw),dx=x-T.x,dy=y-T.y;return [c*dx+s*dy,-s*dx+c*dy]}
+let LV={};
+async function loadLive(){try{LV=await (await fetch('/api/live')).json();
+  if(LV.pose){const t=MAP.trail,p=LV.pose,l=t[t.length-1]; if(!l||Math.hypot(l[0]-p.x,l[1]-p.y)>0.05)t.push([p.x,p.y]); if(t.length>3000)t.shift()}
+}catch(e){}}
+function drawMap(){
+  const cv=$('map'),r=cv.getBoundingClientRect(),dpr=devicePixelRatio||1; if(!r.width)return;
+  cv.width=r.width*dpr; cv.height=r.height*dpr; const g=cv.getContext('2d'); g.scale(dpr,dpr);
+  const W=r.width,H=r.height;
+  // bounds in plain loops: Math.min(...array) throws past ~120k points (12-15: the map died at 128k)
+  let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity; const grow=(x,y)=>{if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y};
+  const pts=MAP.odom||[];
+  for(let i=0;i<pts.length;i+=3)grow(pts[i],pts[i+1]);
+  if(LV.pose)grow(LV.pose.x,LV.pose.y);
+  for(const q of MAP.trail)grow(q[0],q[1]);
+  if(!isFinite(x0)){g.fillStyle='#9a9fa7';g.font='13px system-ui';g.fillText('No map yet',12,22);return}
+  const pad=1.5; x0-=pad;x1+=pad;y0-=pad;y1+=pad; const k=Math.min(W/(x1-x0),H/(y1-y0)); const ox=(W-(x1-x0)*k)/2, oy=(H-(y1-y0)*k)/2;
+  const X=x=>ox+(x-x0)*k, Y=y=>H-(oy+(y-y0)*k);
+  // 1 m grid
+  g.strokeStyle='#16181b';g.lineWidth=1;for(let gx=Math.ceil(x0);gx<=x1;gx++){g.beginPath();g.moveTo(X(gx),0);g.lineTo(X(gx),H);g.stroke()}
+  for(let gy=Math.ceil(y0);gy<=y1;gy++){g.beginPath();g.moveTo(0,Y(gy));g.lineTo(W,Y(gy));g.stroke()}
+  const sz=Math.max(1.5,0.1*k);
+  g.fillStyle='#4a5466';for(let i=0;i<pts.length;i+=3){const z=pts[i+2];if(z<0.12)g.fillRect(X(pts[i])-sz/2,Y(pts[i+1])-sz/2,sz,sz)}
+  g.fillStyle='#e8e9eb';for(let i=0;i<pts.length;i+=3){const z=pts[i+2];if(z>=0.12&&z<1.8)g.fillRect(X(pts[i])-sz/2,Y(pts[i+1])-sz/2,sz,sz)}
+  // trail
+  if(MAP.trail.length>1){g.strokeStyle='rgba(62,207,142,.5)';g.setLineDash([4,4]);g.lineWidth=2;g.beginPath();MAP.trail.forEach((q,i)=>i?g.lineTo(X(q[0]),Y(q[1])):g.moveTo(X(q[0]),Y(q[1])));g.stroke();g.setLineDash([])}
+  // path
+  if(Array.isArray(LV.path)&&LV.path.length>1&&LV.status!=='idle'){g.strokeStyle='#5b9cff';g.lineWidth=2.5;g.beginPath();LV.path.forEach((q,i)=>i?g.lineTo(X(q[0]),Y(q[1])):g.moveTo(X(q[0]),Y(q[1])));g.stroke()}
+  // agent goals of this run
+  MAP.goals.forEach((q,i)=>{g.fillStyle='#f5b84a';g.beginPath();g.arc(X(q[0]),Y(q[1]),5,0,7);g.fill();g.fillStyle='#0e0f11';g.font='bold 9px system-ui';g.textAlign='center';g.fillText(String(i+1),X(q[0]),Y(q[1])+3)});
+  g.textAlign='left';
+  // dog
+  if(LV.pose){const p=LV.pose,cx=X(p.x),cy=Y(p.y),a=-p.yaw;g.save();g.translate(cx,cy);g.rotate(a);g.fillStyle='#3ecf8e';
+    g.beginPath();g.moveTo(11,0);g.lineTo(-7,6);g.lineTo(-4,0);g.lineTo(-7,-6);g.closePath();g.fill();g.restore()}
+  // scale
+  g.fillStyle='#9a9fa7';g.font='11px system-ui';g.fillRect(10,H-14,k,2);g.fillText('1 m',14+k,H-10);
+}
+function syncGoals(){ // goals from this run's agent events: "goal 3: (-6.3, 8.4)"
+  const r=(S&&S.run)||{}; if(r.run!==MAP.runId){MAP.runId=r.run;MAP.goals=[];MAP.trail=[]}
+  const gs=[];for(const e of (S&&S.events)||[]){if(e.kind==='goal'){const m=/\((-?[\d.]+),\s*(-?[\d.]+)\)/.exec(e.text||'');if(m)gs.push([+m[1],+m[2]])}}
+  MAP.goals=gs;
+}
+setInterval(loadCloud,2000);loadCloud();
+setInterval(()=>{loadLive().then(()=>{syncGoals();drawMap()})},500);
+addEventListener('resize',drawMap);
+
 </script>
 </body>
 </html>

@@ -1072,6 +1072,8 @@ function render() {
 
   const bat = st && st.battery_pct != null ? st.battery_pct : h && h.battery_pct;
   stat("stBattery", bat != null ? `${Math.round(bat)} %` : "Unknown", bat == null ? "" : bat < 15 ? "critical" : bat < 30 ? "warning" : "");
+  const rb = ((st && st.riders) || []).map((r) => (r.status || {}).battery).find((b) => typeof b === "number" && b >= 0);
+  stat("stPhone", rb != null ? `${Math.round(rb * 100)} %` : "None", rb == null ? "" : rb < 0.15 ? "critical" : rb < 0.3 ? "warning" : "");
   stat("stMode", st && st.mode != null ? `${st.mode}` : "Unknown");
   const vfps = h ? h.fps_video : st && st.dog_link ? st.dog_link.video_fps : null;
   stat("stVideo", vfps != null ? `${Number(vfps).toFixed(1)} fps` : "Unknown", vfps != null && vfps < 5 ? "warning" : "");

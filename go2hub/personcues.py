@@ -122,9 +122,15 @@ class PersonCues:
         return os.environ.get("GO2HUB_CUES", "on") != "off" or \
             getattr(self.detect, "__func__", None) is not PersonCues._watch_detect
 
+    def bench_off(self) -> bool:
+        """heelbench run with Watch off (find-items, lock-up): no person cues. 12-17: a covered grill kept coming
+        in as a "person" mid-search; a benchmark has no people to watch for."""
+        b = getattr(self.hub, "bench", None) or {}
+        return b.get("watch") == "off"
+
     def active(self) -> bool:
         a = getattr(self.hub, "agent", None)
-        return bool(a is not None and a.cid and a.armed and self.enabled())
+        return bool(a is not None and a.cid and a.armed and self.enabled() and not self.bench_off())
 
     def feed(self, src: str, jpeg: bytes, yaw_off: float = 0.0, mount: dict | None = None, name: str | None = None):
         """Loop side, every frame of a dog-mounted camera: keep the newest one while a task runs (cheap)."""
@@ -148,7 +154,7 @@ class PersonCues:
 
     def task_started(self) -> None:
         """A new agent task armed: scan the recent dog / rider memory frames for people (scene backfill)."""
-        if not self.enabled() or getattr(self.hub, "memory", None) is None:
+        if not self.enabled() or self.bench_off() or getattr(self.hub, "memory", None) is None:
             return
         if self.bf_task is not None and not self.bf_task.done():
             self.bf_task.cancel()

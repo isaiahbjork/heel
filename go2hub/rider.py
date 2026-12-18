@@ -40,7 +40,7 @@ log = logging.getLogger("go2hub.rider")
 RIDER_ALLOWED = ("hello", "ping", "rider_hello", "rider_heard", "rider_status", "rider_photo_result",
                  "audio_register")  # + binary "ai" (dog audio, go2hub/dogaudio.py)
 RESOLUTIONS = ("720p", "1080p", "1440p", "4k")
-PHOTO_TIMEOUT_S = 15.0
+PHOTO_TIMEOUT_S = 8.0  # 12-17: stills take 1-3 s; 15 s waits on a phone that had dropped off Wi-Fi cost a run 30 s
 PHOTO_KEEP = 6
 H264_QUEUE = 8  # access units waiting for the decoder before the hub drops them and waits for a keyframe
 

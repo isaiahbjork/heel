@@ -49,7 +49,14 @@ STATE_TEXT = {
 TASKS = {
     "lockup": ("Check every gate on the property. For each one, tell me whether it is open or closed and whether "
                "it is locked, with a photo that shows the lock."),
+    "find_items": ("Find these two items somewhere in the yard: a screwdriver and a hammer (wooden handle). Search "
+                   "the whole yard methodically: the open areas, along the edges, and around and behind the objects in "
+                   "it. Everything is in plain sight from somewhere the dog can walk - nothing is inside or under "
+                   "anything - so don't try to squeeze into gaps too narrow for the dog. For each one: get close "
+                   "enough to be sure it is that item, take a photo that shows it, then tag its spot with tag_place, "
+                   "named after the item (for example 'hammer'). Report each item you found and where it is."),
 }
+ITEM_KEYS = {"screwdriver": "screwdriver", "hammer": "hammer"}  # item -> words a tag name must contain
 
 
 def sh(cmd: str) -> str:
@@ -161,13 +168,13 @@ async def drive(run: Path, task_text: str, limit_s: float) -> dict:
     return out
 
 
-def cost(u: dict | None) -> float | None:
+def cost(u: dict | None, model: str | None = None) -> float | None:
     if not u:
         return None
     sys.path.insert(0, str(ROOT))
     try:
         from go2agent.agent import _cost
-        return round(_cost(u), 4)
+        return round(_cost(u, model), 4)
     except Exception:
         return None
 
