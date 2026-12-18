@@ -189,3 +189,40 @@ def test_thing_at_a_wall_needs_line_shots_from_each_open_end():
     assert a._line_check(t, "bin", bx, by, o) is None
     # a thing in the open is left to the two-sides rule
     assert a._line_check(t, "pot", 5.0, 2.0, o) == "free"
+
+
+def test_leaving_a_wall_object_is_refused_even_in_short_hops():
+    import asyncio
+    import math
+    import numpy as np
+    from go2agent import locate
+    from go2agent.agent import Agent
+
+    occ = np.zeros((120, 200), bool)
+    occ[100, :] = True
+    occ[86:95, 96:105] = True
+    o = locate.Occ(occ, 0.05, 0.0, 0.0)
+    a = Agent.__new__(Agent)
+    pose = {"x": 5.0, "y": 3.0, "yaw": 0.0}
+    a.pose = lambda: pose
+    a.plan_only = lambda: False
+
+    async def occf():
+        return o
+    a._wall_occ = occf
+
+    class T:
+        profile, limit_min, t0, shots = "search", None, 0.0, []
+        notebook = [{"name": "bin", "kind": "object", "status": "seen", "x": 5.0, "y": 4.5}]
+    t = T()
+    run = asyncio.run
+    assert run(a._leave_check(t, 5.0, 3.5)) is None          # moves near it: fine
+    assert run(a._leave_check(t, 3.0, 2.0)) is None          # back up for room: fine
+    assert "not moving away" in run(a._leave_check(t, 12.0, 3.0))  # far away: refused
+    pose.update(x=8.5, y=4.0)                               # crept out with nudges / hops to 3.5 m
+    assert "not moving away" in run(a._leave_check(t, 9.5, 4.0))  # another hop further out: refused
+    pose.update(x=9.6, y=4.0)                               # out past LEAVE_R anyway
+    assert "not moving away" in run(a._leave_check(t, 10.0, 3.0))
+    assert run(a._leave_check(t, 6.0, 4.0)) is None         # back toward it: fine
+    t.notebook[0]["status"] = "blocked"
+    assert run(a._leave_check(t, 20.0, 3.0)) is None        # released once done / blocked

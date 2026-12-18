@@ -1183,6 +1183,10 @@ class Agent:
                 pts.append({"x": round(float(q["x"]), 2), "y": round(float(q["y"]), 2)})
             except (KeyError, TypeError, ValueError):
                 continue
+        for q in [{"x": x, "y": y}] + pts:  # every waypoint: a route must not carry the dog away either
+            stay = await self._leave_check(t, q["x"], q["y"])
+            if stay:
+                return stay, True
         if not pts or self.plan_only():
             return await self._go_to(t, x, y, stop_m=stop_m, plan=plan, sure=sure, accept_route=accept_route)
         t.queue, t.route = pts, {"n": len(pts) + 1, "done": 0, "skipped": []}
@@ -1236,8 +1240,23 @@ class Agent:
             x, y = float(x), float(y)
         except (TypeError, ValueError):
             return None
-        here = [(n, lu) for n, lu in await self._wall_todo(t, (p["x"], p["y"]), LEAVE_R)
-                if math.hypot(n["x"] - x, n["y"] - y) > LEAVE_R]
+        # Sticky: once the dog has been within LEAVE_R of a wall object with shots missing, that object holds it
+        # until done or blocked. Backing up for room, or going round it to the far end, is fine (goal within
+        # LEAVE_R of it); a goal further away is refused however it is split into hops, and if the dog got further
+        # out anyway (nudges) every goal must lead back toward it.
+        eng = t.__dict__.setdefault("_engaged", set())
+        todo = await self._wall_todo(t)
+        for n, _lu in todo:
+            if math.hypot(n["x"] - p["x"], n["y"] - p["y"]) <= LEAVE_R:
+                eng.add(n["name"].lower())
+        here = []
+        for n, lu in todo:
+            if n["name"].lower() not in eng:
+                continue
+            d_goal = math.hypot(n["x"] - x, n["y"] - y)
+            d_now = math.hypot(n["x"] - p["x"], n["y"] - p["y"])
+            if d_goal > max(LEAVE_R, d_now + 0.3) or (d_now > LEAVE_R and d_goal > LEAVE_R):
+                here.append((n, lu))
         if not here:
             return None
         rows = "; ".join(f"'{n['name']}': " + ", ".join(
