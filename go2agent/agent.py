@@ -82,6 +82,9 @@ GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
 LINE_OFF_M = 0.2  # where to put the lens: this far off the wall (12-18 demo: 0.1-0.2 m, the wall fills one edge)
 LINE_BACK_M = 1.0  # and this far out along the wall from the thing
 LINE_PERP_MAX = 0.5  # a line shot: lens no further off the wall than this (map noise included)
+JUDGE_MODEL = os.environ.get("GO2AGENT_JUDGE_MODEL", "claude-opus-5-5")  # "" = off (geometry rule only)
+JUDGE_MAX_PHOTOS = 6
+JUDGE_TIMEOUT_S = 40.0
 LEAVE_R = 4.0  # search: no go_to further than this from a wall object with line shots missing, while near it
 LEAVE_LAST_S = 150.0  # ...except in the last 2.5 min
 WAIT_MAX_S = 120.0
@@ -2187,6 +2190,70 @@ class Agent:
                 f"drive away from it or report while it is missing. If an end cannot be reached, map_note it blocked "
                 f"with the reason.")
 
+    async def _judge_searched(self, t: Task, name: str, x: float, y: float, note: str, geo: str | None):
+        """12-18 (Isaiah): an Opus judge looks at the photos and decides 'searched'. Geometry cannot tell an end that
+        is physically blocked (blue bin against the house wall: one clean line shot, the other end has no room)
+        from one that was skipped. Returns (ok, reason) or None when no judge (no client / no photos / API error:
+        the geometry rule decides)."""
+        client = self.client() if JUDGE_MODEL else None
+        if client is None:
+            return None
+        vs = sorted(self._views(t, x, y), key=lambda v: v["d"])
+        ids, seen = [], set()
+        line = {s["fid"] for s in t.shots for e in self._line_ends(x, y, t.__dict__.get("_judge_occ"))
+                if not e["closed"] and self._line_shot(s, x, y, e)}
+        for v in sorted(vs, key=lambda v: (v["frame"] not in line, v["d"])):
+            if v["frame"] in seen or v["frame"] is None:
+                continue
+            seen.add(v["frame"])
+            ids.append(v)
+            if len(ids) >= JUDGE_MAX_PHOTOS:
+                break
+        if not ids:
+            return None
+        content = []
+        for v in ids:
+            f = t.frames.get(v["frame"]) or {}
+            img = f.get("full") or f.get("jpeg")
+            if img is None and v["frame"] > 0:
+                img = await self.hub.get_bytes(f"/memory/frame/{v['frame']}.jpg", 4.0)
+            if not img:
+                continue
+            content.append({"type": "text", "text": f"photo {v['frame']}: lens {v['d']} m from the object, looking "
+                            f"from the {self._side(v['from_deg'])}{', DOWN THE WALL LINE' if v['frame'] in line else ''}"
+                            f"{', nose down' if v['nose_down'] else ''}"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": base64.b64encode(img).decode()}})
+        if not content:
+            return None
+        content.append({"type": "text", "text": (
+            f"Object: '{name}'. The search agent says it is searched; its note: \"{note or '(none)'}\".\n"
+            f"Map check: {geo or 'no wall next to it; close photos from two sides are the rule'}.\n"
+            "You judge one thing: across these photos, has the ground where a small tool (screwdriver, hammer) "
+            "could hide at this object been seen clearly: the gap between the object and any wall or fence, "
+            "behind its wheels, around its base? An end that the photos show is truly blocked (no room for the "
+            "dog: the object touches the wall, another object fills it) needs no photo from there, if the photos "
+            "show the ground from the other end well enough. Do not accept a front view of a gap that is only "
+            "visible from along the wall. Reply with JSON only: {\"searched\": true|false, \"reason\": \"<one "
+            "sentence: what is seen / what is not>\", \"look_from\": \"<if false: where the missing view must be "
+            "taken from, e.g. 'the north-east end, along the house wall'>\", \"item_seen\": \"<photo id + what, if "
+            "any tool-like thing is visible, else empty>\"}")})
+        try:
+            r = await asyncio.wait_for(client.messages.create(
+                model=JUDGE_MODEL, max_tokens=4000, messages=[{"role": "user", "content": content}]), JUDGE_TIMEOUT_S)
+            u = r.usage
+            t.__dict__["judge_usd"] = t.__dict__.get("judge_usd", 0.0) + (
+                (u.input_tokens or 0) * 4 + (u.output_tokens or 0) * 20) / 1e6
+            txt = "".join(getattr(b, "text", "") or "" for b in r.content if getattr(b, "type", "") == "text")
+            log.info("judge raw %s (%s): %s", name, r.stop_reason, txt[:400].replace("\n", " "))
+            m = re.search(r"\{.*\}", txt, re.S)
+            d = json.loads(m.group(0)) if m else {}
+            log.info("judge %s: %s", name, d)
+            return bool(d.get("searched")), d
+        except Exception:
+            log.exception("judge")
+            return None
+
     async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
                             y: float | None = None, note: str = "", frame: int | None = None):
         name = str(name).strip()[:60]
@@ -2207,7 +2274,40 @@ class Agent:
                 x, y = p["x"], p["y"]
         x, y = round(float(x), 2), round(float(y), 2)
         partial = False
-        if status == "searched":
+        judged = None
+        if status == "searched" and kind == "object" and t.profile == "search" and not self.plan_only():
+            t.__dict__["_judge_occ"] = await self._wall_occ()
+            geo = self._line_check(t, name, x, y, t.__dict__["_judge_occ"])
+            judged = await self._judge_searched(t, name, x, y, str(note), None if geo in (None, "free") else
+                                                geo.split(" Line up:")[0])
+        if judged is not None:
+            ok, d = judged
+            if ok:
+                note = (str(note) + f" [judge: {d.get('reason', '')}]")[:300]
+            else:
+                if old is None:
+                    t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
+                                       "note": str(note)[:200], "frame": frame,
+                                       "min": round((time.time() - t.t0) / 60.0, 1)})
+                lu = self._line_up(t, x, y, t.__dict__.get("_judge_occ"))
+                spots = ("; line-up spots: " + ", ".join(
+                    f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) "
+                    f"face(yaw_deg={e['face_yaw_deg']})" for e in lu)) if lu else ""
+                seen_item = f" It also says: {d['item_seen']}." if d.get("item_seen") else ""
+                if t.route or t.drive is not None:
+                    p = self.pose()
+                    if p and math.hypot(p["x"] - x, p["y"] - y) <= 2 * LEAVE_R:
+                        self._route_clear(t)
+                        await self._drop_drive(t)
+                        t.goal_active = True
+                        await self._stop_goal()
+                        seen_item += " Your drive was stopped."
+                return (f"NOT searched yet: the photo judge looked at your photos of '{name}': "
+                        f"{d.get('reason', '')} Missing view: {d.get('look_from') or 'see reason'}{spots}.{seen_item} "
+                        "Take that photo now (line up parallel to the wall, nudge in, shimmy toward it, ultrawide), "
+                        "then map_note searched again. If that view truly cannot be taken, say exactly why in the "
+                        "note: the judge weighs it against the photos."), True
+        if status == "searched" and judged is None:
             why = await self._searched_check(t, name, kind, x, y)
             if why:
                 k = t.gate[name.lower()] = t.gate.get(name.lower(), 0) + 1
@@ -2237,6 +2337,8 @@ class Agent:
         else:
             t.notebook.append(rec)
         out = {"saved": rec, "notebook_size": len(t.notebook)}
+        if status == "searched" and judged is not None and judged[1].get("item_seen"):
+            out["judge_saw"] = (f"{judged[1]['item_seen']}: go and verify it (a candidate), it may be the item")
         if kind == "object" and status in ("seen", "candidate"):
             lu = self._line_up(t, x, y, await self._wall_occ())
             if lu:

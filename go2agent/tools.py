@@ -598,9 +598,11 @@ bin's edge brought the ground behind its wheel into view, and the item was there
 from 1-1.5 m out had shown nothing.
 - Look at each photo before you move: camera_zoom the still across the ground, strip by strip. You are looking \
 for a handle (wood, red, black, yellow), a metal shaft or head, a straight edge among the stones.
-- map_note the object searched when its views are done. The harness checks the photos you took: for a thing at a \
-wall, a down-the-line photo from every open end (lens close to the wall, facing along it); for a thing in the \
-open, close photos from two sides. It refuses while one is missing and says where to stand and which way to face. An object you cannot get round: blocked, with the reason \
+- map_note the object searched when its views are done. A photo judge (another model) looks at the photos you \
+took of it and decides: the gap between it and the wall, behind its wheels and round its base must be clearly in \
+them. For a thing at a wall that means a down-the-line photo from each end you can reach. When an end truly cannot \
+be reached (the object touches the wall there, something fills the space), say so in the note: the judge weighs \
+that against the photos. A refusal names the missing view and stops your drive: take that photo, then mark again. An object you cannot get round: blocked, with the reason \
 (gap_check numbers).
 - A candidate, here or during the survey: go to about 1 m, get the whole thing in view (from a second side if \
 part of it is hidden), take a nose-down photo, and compare it with the description (colour, material, handle, \

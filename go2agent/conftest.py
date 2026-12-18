@@ -11,6 +11,7 @@ os.environ.setdefault("GO2HUB_CUES", "off")
 # the scripted tests were written for the blocking go_to: same drive code, held until it ends. The non-blocking
 # path (production default 4 s) is tested in tests/test_async_drive.py with a short hold.
 os.environ.setdefault("GO2AGENT_GO_TO_HOLD_S", "inf")
+os.environ.setdefault("GO2AGENT_JUDGE_MODEL", "")  # no photo judge calls in tests (fake clients)
 
 import pytest  # noqa: E402
 
