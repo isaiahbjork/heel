@@ -114,10 +114,10 @@ class Demo:
                                               stdout=open(d / "rec.log", "w"), stderr=subprocess.STDOUT)
         self.procs["state"] = subprocess.Popen([PY, str(DEMOS / "record_state.py"), str(d)], cwd=ROOT, env=env,
                                                stdout=open(d / "state.log", "w"), stderr=subprocess.STDOUT)
-        try:  # AAC mono 16 kHz is plenty for speech; -nostdin so a 'q' on stdin is the clean stop
+        try:  # AAC mono 48 kHz 160k (16 kHz 64k sounded like a phone call, 12-18); -nostdin so a 'q' on stdin is the clean stop
             self.procs["audio"] = subprocess.Popen(
                 ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "avfoundation", "-i", f":{self.mic}",
-                 "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k", str(d / "audio.m4a")],
+                 "-ac", "1", "-ar", "48000", "-c:a", "aac", "-b:a", "160k", str(d / "audio.m4a")],
                 stdout=open(d / "audio.log", "w"), stderr=subprocess.STDOUT)
         except OSError as e:
             self.audio_err = f"no audio: {e}"
