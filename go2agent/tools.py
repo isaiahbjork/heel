@@ -6,13 +6,15 @@ go_to: a goal through the hub's one goal path (Drive -> DimOS drives; Plan only 
 """
 
 XY = {"type": "number", "description": "metres, odom frame (the frame of map_image)"}
+PX = {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}  # a pixel [u, v] pointed at in a frame
 
 TOOLS = [
     {
         "name": "map_image",
         "description": "Top-down map PNG of what the dog knows: LiDAR floor (white), unknown (grey), obstacles "
                        "(black), camera coverage (green tint), tagged places, memory hits, viewpoints, the dog "
-                       "(red arrow). Odom frame, metre grid labelled on every edge. Use it to pick viewpoints.",
+                       "(red arrow). Odom frame, metre grid labelled on every edge. Use it to pick where to go, and "
+                       "say where by pointing at it: go_to(frame=<its map_frame>, px=[u, v]).",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -33,7 +35,11 @@ TOOLS = [
     },
     {
         "name": "go_to",
-        "description": "Send a navigation goal (DimOS plans and drives). It does NOT wait for arrival: after a few "
+        "description": "Send a navigation goal (DimOS plans and drives). Say where with x, y, or by POINTING: "
+                       "frame + px = a pixel in an image you were shown. On a map_image frame the pixel is that "
+                       "spot of the map (point at white floor, beside the wall or thing you want, not on it); on a "
+                       "photo it is the thing seen at that pixel and the dog stops 0.8 m short of it. The result "
+                       "gives the x, y it became. It does NOT wait for arrival: after a few "
                        "seconds it returns \"driving\" (goal, m left, ETA) and the dog keeps going; the end of the "
                        "drive (arrived, failed, leg reached, detector hit, timeout) comes later as a DRIVE ENDED note "
                        "(quick outcomes come straight back). A new go_to replaces the running goal at once. While "
@@ -50,18 +56,21 @@ TOOLS = [
                        "Any move of yours (go_to, face, nudge, look_around, tilt, stop) drops the rest of the route.",
         "input_schema": {"type": "object", "properties": {
             "x": XY, "y": XY,
+            "frame": {"type": "integer", "description": "pointing: the id of a map_image or photo you were shown"},
+            "px": {**PX, "description": "pointing: [u, v], the pixel in that frame as you saw it"},
             "stop_m": {"type": "number", "minimum": 0, "maximum": 3, "description": "stop this far short, default 0"},
             "sure": {"type": "boolean", "description": "true only when the target is a tagged place or a position "
                      "you measured with locate in a live frame of this task: then a long trip goes in one drive. "
                      "Memory hits and guesses are not sure. Default false"},
             "accept_route": {"type": "boolean", "description": "after a \"route check\" result only, when you "
                              "checked the map and the route is plausible: drive it anyway, in legs"},
-            "then": {"type": "array", "maxItems": 12, "description": "route: the waypoints after (x, y), in order",
-                     "items": {"type": "object", "properties": {"x": XY, "y": XY}, "required": ["x", "y"]}},
+            "then": {"type": "array", "maxItems": 12, "description": "route: the waypoints after the goal, in "
+                     "order; each {x, y} or {px: [u, v]} (a pixel of the same frame)",
+                     "items": {"type": "object", "properties": {"x": XY, "y": XY, "px": PX}}},
             "plan": {"type": "array", "maxItems": 10, "description": "optional: the remaining viewpoints you plan "
                      "after this one, best first (shown in the app)",
                      "items": {"type": "object", "properties": {"x": XY, "y": XY}, "required": ["x", "y"]}}},
-            "required": ["x", "y"], "additionalProperties": False},
+            "additionalProperties": False},
     },
     {
         "name": "memory_search",
@@ -85,7 +94,8 @@ TOOLS = [
                        "hidden behind, beside or under (bin, barrel, pot, heater, grill, bush, pile, furniture); kind "
                        "area = a stretch of open ground or wall. status: seen (noticed, not searched yet), candidate "
                        "(could be an item: needs a close look), searched, not_it, found, blocked (cannot get to it or "
-                       "round it: say why in note). x, y = its position (from locate; left out = where the dog stands). "
+                       "round it: say why in note). Its position: x, y, or px = the pixel where it is in `frame` (a "
+                       "photo or a map_image); left out = where the dog stands. "
                        "'searched' and 'blocked' are checked against the photos you took (rider_photo / camera_frames). A "
                        "thing the harness lists as standing at a wall: a photo judge looks at your photos of it and "
                        "your note, and accepts only when the strip between it and the wall is seen (or the photos "
@@ -96,7 +106,7 @@ TOOLS = [
         "input_schema": {"type": "object", "properties": {
             "name": {"type": "string"}, "kind": {"type": "string", "enum": ["object", "area"]},
             "status": {"type": "string", "enum": ["seen", "searched", "candidate", "not_it", "found", "blocked"]},
-            "x": XY, "y": XY, "note": {"type": "string"}, "frame": {"type": "integer"}},
+            "x": XY, "y": XY, "note": {"type": "string"}, "frame": {"type": "integer"}, "px": PX},
             "required": ["name", "status"], "additionalProperties": False},
     },
     {
@@ -425,10 +435,12 @@ TOOLS += [
     {
         "name": "face",
         "description": "Turn in place to a map heading (yaw_deg: 0 = +x/east, 90 = +y/north, 180 = west, -90 = "
-                       "south) or to face a point (x, y). Use it instead of working out nudge turn signs. Refused when "
+                       "south) or to face a point: x, y, or frame + px (a pixel of a map_image or a photo you were "
+                       "shown). Use it instead of working out nudge turn signs. Refused when "
                        "there is no room to turn (then nudge(forward_m=-0.3) first).",
         "input_schema": {"type": "object", "properties": {
-            "yaw_deg": {"type": "number"}, "x": XY, "y": XY}, "additionalProperties": False},
+            "yaw_deg": {"type": "number"}, "x": XY, "y": XY, "frame": {"type": "integer"}, "px": PX},
+            "additionalProperties": False},
     },
     {
         "name": "timeline",
@@ -477,7 +489,10 @@ your tools. Work until the task is done: there is no step or viewpoint limit (on
 the task message states). Do not stop early to save steps, and do not hand the user a step you can do yourself.
 
 Frame: every position is in the dog's odom frame, metres, the same frame as map_image (+x right/east, +y \
-up/north). Headings: 0 deg = +x, 90 = +y. The dog's front camera sees ~70 deg wide, ~0.3-4 m.
+up/north). Headings: 0 deg = +x, 90 = +y. You do not have to read numbers off the grid: go_to, face and map_note \
+take frame + px, a pixel you point at. In a map_image that is the spot on the map (point at white floor beside \
+the wall or thing, not on the black); in a photo it is the thing you see there. The map is where you see the \
+whole space at once: plan your moves on it and point. The dog's front camera sees ~70 deg wide, ~0.3-4 m.
 
 What you have (use it before walking anywhere):
 - Cameras: the dog's camera (camera_frames, look_around); the rider phone on its back (rider-*-back looks \
@@ -726,7 +741,10 @@ items somewhere on the property and tag where each one is. You act only through 
 every item is found or the time is used up.
 
 Frame: every position is in the dog's odom frame, metres, the same frame as map_image (+x right/east, +y \
-up/north). Headings: 0 deg = +x, 90 = +y.
+up/north). Headings: 0 deg = +x, 90 = +y. You do not have to read numbers off the grid: go_to, face and map_note \
+take frame + px, a pixel you point at. In a map_image that is the spot on the map (point at white floor beside \
+the wall or thing, not on the black); in a photo it is the thing you see there. The map is where you see the \
+whole space at once: plan your moves on it and point.
 
 What you have:
 - The dog: go_to, alone or as a route of waypoints (DimOS plans and drives; the LiDAR brake keeps the dog off \

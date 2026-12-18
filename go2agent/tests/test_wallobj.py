@@ -198,3 +198,28 @@ def test_hub_local_grid_reaches_the_finder():
     objs = wallobj.find(occ, pose["x"], pose["y"], 3.5)
     assert len(objs) == 1 and abs(objs[0]["x"] - 2.5) < 0.35 and abs(objs[0]["y"] - 4.5) < 0.2, objs
     assert sum(not e["closed"] for e in objs[0]["ends"]) == 2
+
+
+def test_pointing_at_a_map_pixel_gives_that_spot():
+    """go_to(frame=<map_image>, px=[u, v]): the pixel of the rendered map back to odom metres."""
+    import asyncio
+
+    from go2agent import mapimg
+    from go2agent.agent import Agent, Task
+
+    pose = {"x": 2.0, "y": -1.0, "yaw": 0.3}
+    _png, meta = mapimg.render(pose)
+    a = Agent.__new__(Agent)
+    a.hub = type("H", (), {"grid": None})()
+    t = Task(id=1, text="x")
+    t.frames[7] = {"kind": "map", "map": {"x0": meta["x0"], "y0": meta["y0"], "x1": meta["x1"], "y1": meta["y1"],
+                                          "ppm": meta["px_per_m"], "margin": mapimg.MARGIN}}
+    wx, wy = 3.5, 1.25  # a spot 1.5 m east and 2.25 m north of the dog
+    u = mapimg.MARGIN + (wx - meta["x0"]) * meta["px_per_m"]
+    v = mapimg.MARGIN + (meta["y1"] - wy) * meta["px_per_m"]
+    pt, err = asyncio.run(a._point(t, 7, [u, v]))
+    assert err is None and abs(pt["x"] - wx) < 0.03 and abs(pt["y"] - wy) < 0.03 and pt["src"] == "map"
+    pt, err = asyncio.run(a._point(t, 7, [5, 5]))          # in the margin
+    assert pt is None and "outside the drawn map" in err
+    pt, err = asyncio.run(a._point(t, 99, [100, 100]))     # not a frame it was shown
+    assert pt is None and "not an image shown" in err

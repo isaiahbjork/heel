@@ -987,6 +987,10 @@ class Agent:
             info["cameras_drawn"] = [c["id"] for c in cams]
         mid = await self._shown(t, _png_to_jpeg(png), pose, kind="map", src="map_image")
         info["map_frame"] = mid  # a map, not a photo: never cite it as a find
+        t.frames[mid]["map"] = {"x0": float(meta["x0"]), "y0": float(meta["y0"]), "x1": float(meta["x1"]),
+                                "y1": float(meta["y1"]), "ppm": float(meta["px_per_m"]), "margin": mapimg.MARGIN}
+        info["point_at_it"] = (f"go_to(frame={mid}, px=[u, v]) sends the dog to the spot at that pixel of this map "
+                               "(face and map_note take frame + px too): point at free floor (white)")
         return [img_block(png, "image/png"), {"type": "text", "text": json.dumps(info)}]
 
     async def tool_camera_frames(self, t: Task, n: int = 1):
@@ -1204,13 +1208,77 @@ class Agent:
             log.warning("route check failed", exc_info=True)
             return None
 
-    async def tool_go_to(self, t: Task, x, y, stop_m: float = 0.0, plan=None, sure: bool = False,
-                         accept_route: bool = False, then=None):
+    async def _point(self, t: Task, frame, px):
+        """A place given by pointing at an image the agent was shown (12-18: cleaner than reading numbers
+        off the grid, and the same idea as SuperSONIC's point-in-the-camera-image targets). A map_image frame: the
+        pixel is that spot of the map (its own scale). A photo: what is seen at the pixel (locate: bearing from the
+        lens, range from the LiDAR or the ground plane). -> ({x, y, src, cell?}, None) or (None, why not)."""
+        try:
+            fid, u, v = int(frame), float(px[0]), float(px[1])
+        except (TypeError, ValueError, IndexError):
+            return None, "pointing needs frame = the id of an image you were shown and px = [u, v] in its pixels"
+        f = t.frames.get(fid)
+        if f is None:
+            return None, f"frame {fid} is not an image shown to you in this task"
+        if f["kind"] != "map":
+            res, err = await self._locate(t, fid, [u, v])
+            if err:
+                return None, err
+            return {"x": round(res["x"], 2), "y": round(res["y"], 2), "src": res["src"]}, None
+        m = f.get("map")
+        if not m:
+            return None, f"map frame {fid} has no scale stored: call map_image again and point at the new one"
+        x = m["x0"] + (u - m["margin"]) / m["ppm"]
+        y = m["y1"] - (v - m["margin"]) / m["ppm"]
+        if not (m["x0"] <= x <= m["x1"] and m["y0"] <= y <= m["y1"]):
+            return None, (f"pixel [{u:.0f}, {v:.0f}] is outside the drawn map (the margin or the legend): the map "
+                          f"area runs from pixel {m['margin']} to {m['margin'] + (m['x1'] - m['x0']) * m['ppm']:.0f} "
+                          f"across and {m['margin']} to {m['margin'] + (m['y1'] - m['y0']) * m['ppm']:.0f} down")
+        out = {"x": round(x, 2), "y": round(y, 2), "src": "map"}
+        g = mapimg.grid_cells(self.hub.grid)
+        if g is not None:
+            a, res, ox, oy = g
+            i, j = int(math.floor((x - ox) / res)), int(math.floor((y - oy) / res))
+            if 0 <= j < a.shape[0] and 0 <= i < a.shape[1]:
+                out["cell"] = ("unknown", "free", "occupied")[min(2, int(a[j, i]))]
+        return out, None
+
+    @staticmethod
+    def _point_note(frame, px, pt: dict) -> str:
+        n = f"pointed at frame {frame} px {list(px)} = ({pt['x']}, {pt['y']})"
+        if pt.get("cell") == "occupied":
+            n += ": that pixel is on an obstacle (black); the dog stops beside it. Point at white floor next time"
+        elif pt.get("cell") == "unknown":
+            n += ": that pixel is floor the LiDAR has not seen (grey)"
+        elif pt["src"] == "lidar":
+            n += ": the thing the LiDAR sees at that pixel; the dog stops short of it"
+        return n + "."
+
+    async def tool_go_to(self, t: Task, x=None, y=None, stop_m: float = 0.0, plan=None, sure: bool = False,
+                         accept_route: bool = False, then=None, frame=None, px=None):
         """go_to; with then=[{x, y}, ...] a route: the dog drives through every waypoint without a model call in
-        between (12-17: "map the entire yard first, fast"; 56 % of a run was the dog waiting on the model)."""
+        between (12-17: "map the entire yard first, fast"; 56 % of a run was the dog waiting on the model).
+        The goal and the waypoints are x, y, or a pixel pointed at in an image (frame + px; waypoints: {px})."""
+        pointed = ""
+        if px is not None:
+            pt, why = await self._point(t, frame, px)
+            if pt is None:
+                return why, True
+            x, y = pt["x"], pt["y"]
+            pointed = self._point_note(frame, px, pt)
+            if pt["src"] == "lidar" and not stop_m:
+                stop_m = 0.8  # the pixel is on a thing: stop beside it, not in it
+        elif x is None or y is None:
+            return "go_to needs x, y or frame + px (a pixel of a map_image or of a photo)", True
         pts = []
         for q in (then if isinstance(then, list) else [])[:ROUTE_MAX]:
             try:
+                if isinstance(q, dict) and q.get("px") is not None:
+                    pt, why = await self._point(t, q.get("frame", frame), q["px"])
+                    if pt is None:
+                        return f"waypoint {q['px']}: {why}", True
+                    pts.append({"x": pt["x"], "y": pt["y"]})
+                    continue
                 pts.append({"x": round(float(q["x"]), 2), "y": round(float(q["y"]), 2)})
             except (KeyError, TypeError, ValueError):
                 continue
@@ -1218,12 +1286,15 @@ class Agent:
         if stay:
             return stay, True
         if not pts or self.plan_only():
-            return await self._go_to(t, x, y, stop_m=stop_m, plan=plan, sure=sure, accept_route=accept_route)
+            res = await self._go_to(t, x, y, stop_m=stop_m, plan=plan, sure=sure, accept_route=accept_route)
+            return _append(res, pointed) if pointed else res
         t.queue, t.route = pts, {"n": len(pts) + 1, "done": 0, "skipped": []}
         t.planned = [dict(q) for q in pts[:10]]
         res = await self._go_to(t, x, y, stop_m=stop_m, plan=None, sure=sure, accept_route=True)
         c, err = self._res(res)
-        note = (f"ROUTE: {len(pts)} more waypoint(s) queued; the dog drives through all of them without stopping and "
+        note = ((pointed + " " if pointed else "") +
+                f"ROUTE: {len(pts)} more waypoint(s) queued {json.dumps(pts) if pointed else ''}; the dog drives "
+                "through all of them without stopping and "
                 "ROUTE ENDED arrives as a note. Meanwhile: frames_at() (what it just passed), map_note, map_image, "
                 "camera_zoom. Any move of yours (go_to, face, nudge, look_around, tilt, stop) drops the rest of the route.")
         if not err and t.drive is not None:
@@ -2384,10 +2455,15 @@ class Agent:
         t.wake.set()
 
     async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
-                            y: float | None = None, note: str = "", frame: int | None = None):
+                            y: float | None = None, note: str = "", frame: int | None = None, px=None):
         name = str(name).strip()[:60]
         if not name:
             return "name is empty", True
+        if px is not None and (x is None or y is None):
+            pt, why = await self._point(t, frame, px)
+            if pt is None:
+                return why, True
+            x, y = pt["x"], pt["y"]
         if status not in ("seen", "searched", "candidate", "not_it", "found", "blocked"):
             return "status must be seen, searched, candidate, not_it, found or blocked", True
         kind = "area" if str(kind).strip().lower() == "area" else "object"
@@ -2697,9 +2773,15 @@ class Agent:
                     "is wide. A viewpoint with no path: skip it and say so. After the perimeter, the interior.")
         return json.dumps(r)
 
-    async def tool_face(self, t: Task, yaw_deg: float | None = None, x: float | None = None, y: float | None = None):
+    async def tool_face(self, t: Task, yaw_deg: float | None = None, x: float | None = None, y: float | None = None,
+                        frame=None, px=None):
         if self.plan_only():
             return "plan only mode: the dog does not turn", True
+        if px is not None:
+            pt, why = await self._point(t, frame, px)
+            if pt is None:
+                return why, True
+            x, y = pt["x"], pt["y"]
         p = self.pose()
         if x is not None and y is not None:
             want = math.atan2(float(y) - p["y"], float(x) - p["x"])
