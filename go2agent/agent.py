@@ -31,7 +31,11 @@ log = logging.getLogger("go2agent")
 
 MODEL = "claude-opus-5-5"  # one model for every call (planning, ranking, confirmation)
 EFFORT = os.environ.get("GO2AGENT_EFFORT", "medium")
-MODELS = ("claude-opus-5-5", "claude-fable-5-2")  # a task may pick one (heelbench model comparison, 12-17)
+MODELS = ("claude-opus-5-5", "claude-fable-5-2", "google/gemini-helium")  # a task may pick one (heelbench)
+# Non-Claude models go through OpenRouter's Anthropic-style endpoint (same messages, tools and images; Gemini
+# caches by itself)
+OPENROUTER_URL = "https://openrouter.ai/api"
+OPENROUTER_KEY_PATH = Path(os.environ.get("GO2AGENT_OPENROUTER_KEY_FILE", str(Path.home() / ".openrouter_api_key")))
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 KEY_PATH = Path(os.environ.get("GO2AGENT_KEY_FILE", str(Path.home() / ".anthropic_api_key")))
 # Server-side refusal fallback would re-run a declined request on ANOTHER model: off, so every call stays on MODEL.
