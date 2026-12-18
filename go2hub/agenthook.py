@@ -41,6 +41,7 @@ log = logging.getLogger("go2hub.agent")
 AGENT_TURN_WZ = float(os.environ.get("GO2HUB_AGENT_TURN_WZ", "0.6"))  # rad/s; above the turn deadband (GO2DIMOS_MIN_WZ 0.5)
 AGENT_TURN_MAX = math.radians(120)  # one turn step at most
 AGENT_TURN_TOL = math.radians(5)
+TILT_RESEND_S = 0.5  # Euler holds ~1 s on the Go2 (measured 12-18), so it is resent while tilted
 AGENT_ACTIONS = ("stand", "rise_sit", "lie_down", "sit_down", "euler")  # the agent's pose / tilt tools, nothing else
 DRAIN_S = 90.0  # POST /agent/drain: refuse new agent tasks this long (a restart is coming)
 AGENT_TILT_MAX = math.radians(20)
@@ -569,6 +570,11 @@ class AgentHook:
         why = self._refuse() or self.turn_check(cid)
         if why or not s.grant_agent(cid, f"pose {name}"):
             return res(False, why or "no control")
+        tilt = name == "euler" and abs(params["pitch"]) >= 1e-3
+        if tilt and self.posed != "euler":
+            # 12-18 on the dog: after walking an Euler is answered OK and ignored (pitch 2.2 -> 2.2 deg). After
+            # BalanceStand one Euler holds ~1 s, then the dog levels itself; resent every 0.5 s it holds (14.5 deg).
+            hub.actions.handle(cid, {"name": "balance", "params": None, "id": f"{rid}-balance"}, agent=True)
         hub.actions.handle(cid, {"name": name, "params": params, "id": rid}, agent=True)
         last = hub.actions.last.get(name)
         ok = last is not None and last.status in ("sent", "running", "done")
@@ -593,7 +599,27 @@ class AgentHook:
             tk.add_done_callback(hub._bg_tasks.discard)
         else:
             self.posed = name
+            if tilt:
+                self._tilt_hold(cid, dict(params))
         res(True)
+
+    def _tilt_hold(self, cid, params: dict) -> None:
+        """Resend the agent's Euler every TILT_RESEND_S while it stays tilted and holds control (see above)."""
+        old = getattr(self, "_tilt_task", None)
+        if old is not None and not old.done():
+            old.cancel()
+        hub, s = self.hub, self.hub.safety
+
+        async def hold():
+            while True:
+                await asyncio.sleep(TILT_RESEND_S)
+                if self.posed != "euler" or s.controller != cid or s.estop or s.stopped or s.fallen:
+                    return
+                hub.actions.handle(cid, {"name": "euler", "params": params, "id": "tilt-hold"}, agent=True)
+        tk = asyncio.get_running_loop().create_task(hold())
+        self._tilt_task = tk
+        hub._bg_tasks.add(tk)
+        tk.add_done_callback(hub._bg_tasks.discard)
 
     async def _turn(self, cid, rid, dyaw) -> None:
         hub, s = self.hub, self.hub.safety

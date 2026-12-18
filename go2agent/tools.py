@@ -575,12 +575,13 @@ PHASE 3 - CLOSE LOOKS, one object after another:
 - A thing standing at a wall or fence (bin, barrel, can, bush, tree, pot, AC unit), or in a corner: the gap \
 between it and the wall is where items hide, and a photo from in front of it never shows that gap, however \
 close. You see it only by lining up PARALLEL to the wall and looking DOWN THE LINE. map_note and map_notes give \
-each such object its line_up_missing list: for each open end, a spot (about 0.35 m off the wall, 1 m out along \
+each such object its line_up_missing list: for each open end, a spot (about 0.2 m off the wall, 1 m out along \
 it) and the heading that looks back along the wall at the object. For each one: set_tight(true), go_to the \
 spot, face(yaw_deg=<that heading>) so the dog is parallel to the wall, nudge forward 0.2-0.3 m at a time until \
 the object is right beside the lens (when a nudge does not move the dog, go to 0.1 m steps and keep nudging: \
 the brake stops it only when something is really that close), then shimmy sideways toward the wall in 0.1 m \
-nudges (left_m, negative = right) as far as it lets you, so the lens looks straight into the gap: rider_photo(lens \
+nudges (left_m, negative = right) as far as it lets you, so the lens looks straight into the gap: the wall fills one edge of the picture, the object the other, \
+the gap and the ground behind it in the middle. The brake lets the dog within ~0.1 m of a wall. rider_photo(lens \
 ultrawide), tilt(15) + rider_photo, tilt(0). Look at the photo, then do the next open end. A NOT searched reply is not advice: do the missing line-up right \
 then; the harness refuses a go_to away from that object and a report while it is missing. In a corner the \
 open ends are along each of the two walls. Do this for every object at a wall while you are in that part of the \

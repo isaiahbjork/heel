@@ -79,9 +79,9 @@ GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
 # 12-18: a thing at a wall (bin, barrel, bush, tree) is "searched" only with a photo down the wall line from each
 # open end: lens within LINE_PERP_MAX of the wall, facing back along it (the black can in the gate corner was
 # passed on two front photos 100 deg apart; the gap behind it was never in any photo).
-LINE_OFF_M = 0.35  # where to put the lens: this far off the wall
+LINE_OFF_M = 0.2  # where to put the lens: this far off the wall (12-18 demo: 0.1-0.2 m, the wall fills one edge)
 LINE_BACK_M = 1.0  # and this far out along the wall from the thing
-LINE_PERP_MAX = 0.8  # a line shot: lens no further off the wall than this
+LINE_PERP_MAX = 0.5  # a line shot: lens no further off the wall than this (map noise included)
 LEAVE_R = 4.0  # search: no go_to further than this from a wall object with line shots missing, while near it
 LEAVE_LAST_S = 150.0  # ...except in the last 2.5 min
 WAIT_MAX_S = 120.0
@@ -1100,9 +1100,9 @@ class Agent:
             return f"tilt refused: {(r or {}).get('reason') or 'no answer from the hub'}", True
         t.posed = "tilt" if abs(p) > 0.05 else None
         t.tilt_deg = p
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(2.0 if abs(p) > 0.05 else 1.0)  # balance stand + the pitch (~1.5 s on the dog, 12-18)
         self.check()
-        return json.dumps({"pitch_deg": p, "note": "body pitched (+ = nose down, UNVERIFIED sign); the camera "
+        return json.dumps({"pitch_deg": p, "note": "body pitched (+ = nose down: 0.26 rad read +14.5 deg on the IMU 12-18; held until tilt(0)); the camera "
                            "model in locate assumes no pitch, so measure positions level (tilt 0)"})
 
     async def tool_camera_zoom(self, t: Task, x, y, w, h, frame=None):
@@ -2140,7 +2140,9 @@ class Agent:
             bx, by = x - nx * (off - LINE_OFF_M), y - ny * (off - LINE_OFF_M)
             for s in (1, -1):
                 ex, ey = s * ux, s * uy
-                closed = occ is not None and any(occ.at(bx + ex * r, by + ey * r) for r in (0.7, 0.9, 1.1, 1.3))
+                # probe for a corner / post along the wall 0.45 m off it (closer, the wall's own cells hit)
+                qx, qy = x - nx * (off - 0.45), y - ny * (off - 0.45)
+                closed = occ is not None and any(occ.at(qx + ex * r, qy + ey * r) for r in (0.7, 0.9, 1.1, 1.3))
                 sx, sy = bx + ex * LINE_BACK_M, by + ey * LINE_BACK_M
                 closed = closed or behind_other(w, sx, sy) or behind_other(w, bx + ex * 0.6, by + ey * 0.6)
                 ends.append({"wall": w, "e": (ex, ey), "spot": (round(sx, 1), round(sy, 1)),
