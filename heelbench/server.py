@@ -20,6 +20,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+from .demo import Demo
 from .run import (AGENT_LOG, ITEM_KEYS, LIVE_LOG, PORT as HUB_PORT, ROOT, RUNS, STATE_TEXT, STATES, TASKS, cost, git_hash,
                   health, post)
 
@@ -540,6 +541,7 @@ async def watch_hub(app) -> None:
 
 def make_app() -> web.Application:
     b = Bench()
+    demo = Demo()
     app = web.Application()
 
     async def start_watch(app):
@@ -628,6 +630,24 @@ def make_app() -> web.Application:
     app.router.add_get("/api/cloud", h_cloud)
     app.router.add_get("/api/photos/{rid}", h_photos)
     app.router.add_get("/files/{path:.*}", h_file)
+
+    async def h_demo_state(req):
+        return web.json_response(await asyncio.to_thread(demo.state))
+
+    async def h_demo_start(req):
+        if b.phase not in ("idle", "scoring"):
+            return web.json_response({"ok": False, "error": f"a bench run is {b.phase}"})
+        return web.json_response(await demo.start(await req.json()))
+
+    async def h_demo_stop(req):
+        return web.json_response(await demo.stop(await req.json()))
+
+    async def h_demo_mark(req):
+        return web.json_response(demo.mark(await req.json()))
+    app.router.add_get("/api/demo", h_demo_state)
+    app.router.add_post("/api/demo/start", h_demo_start)
+    app.router.add_post("/api/demo/stop", h_demo_stop)
+    app.router.add_post("/api/demo/mark", h_demo_mark)
     return app
 
 

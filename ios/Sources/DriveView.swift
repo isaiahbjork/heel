@@ -77,7 +77,7 @@ struct DriveView: View {
                         viewButton
                         CameraSourceMenu(selection: $videoSource)
                     }
-                    HStack(spacing: DS.Space.s2) { RiderLightButton(); DogAudioButtons() }.padding(.top, DS.Space.s1)
+                    HStack(spacing: DS.Space.s2) { RiderLensButton(); RiderLightButton(); DogAudioButtons() }.padding(.top, DS.Space.s1)
                 }
             }
             Spacer(minLength: DS.Space.s2)

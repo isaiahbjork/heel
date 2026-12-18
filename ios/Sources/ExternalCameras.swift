@@ -397,8 +397,8 @@ struct CameraFullView: View {
                 // rider controls: one centred row when it fits (landscape), else lens over audio (393 pt portrait)
                 if id.hasPrefix("rider-") {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: DS.Space.s2) { RiderLightButton(); DogAudioButtons() }
-                        VStack(spacing: DS.Space.s2) { RiderLightButton(); DogAudioButtons() }
+                        HStack(spacing: DS.Space.s2) { RiderLensButton(); RiderLightButton(); DogAudioButtons() }
+                        VStack(spacing: DS.Space.s2) { RiderLensButton(); RiderLightButton(); DogAudioButtons() }
                     }
                     .frame(maxWidth: .infinity)
                 }

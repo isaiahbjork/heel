@@ -54,6 +54,16 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:5px;borde
     <button class="stop" id="stopbtn" style="display:none" onclick="if(confirm('Stop the agent? Counts as an intervention.'))api('/api/stop',{})">Operator stop</button>
     <button class="ghost" onclick="const o=$('runsov');o.style.display=o.style.display==='block'?'none':'block';loadRuns()">Runs</button>
   </div></header>
+<div id="demobar" style="display:flex;gap:10px;align-items:center;padding:8px 16px;background:#1b2430;border-bottom:1px solid #2c3a4b;flex-wrap:wrap">
+  <b style="color:#ffb347">Demo recording</b>
+  <span style="opacity:.8;font-size:13px">you drive + talk (Mac mic): pose, speed, photos, LiDAR map, audio</span>
+  <input id="demonote" placeholder="note (where the items are, light, what you'll try)" style="flex:1;min-width:220px;padding:6px 8px;background:#0f151d;color:#ddd;border:1px solid #2c3a4b;border-radius:6px">
+  <button id="demostart" onclick="demoStart()" style="background:#1f7a46;color:#fff;border:0;padding:8px 16px;border-radius:6px;font-weight:600">● Start demo</button>
+  <button id="demomark" onclick="demoMark()" style="display:none;background:#33475e;color:#fff;border:0;padding:8px 12px;border-radius:6px">Mark</button>
+  <button id="demostop" onclick="demoStop(true)" style="display:none;background:#b3262d;color:#fff;border:0;padding:8px 16px;border-radius:6px;font-weight:600">■ Stop</button>
+  <button id="demotoss" onclick="if(confirm('Stop and mark this demo as bad (kept on disk, left out of training)?'))demoStop(false)" style="display:none;background:transparent;color:#ccc;border:1px solid #555;padding:8px 10px;border-radius:6px">Stop, bad take</button>
+  <span id="demostat" style="font-variant-numeric:tabular-nums;font-size:13px"></span>
+</div>
 <div id="runsov"><div id="runs"></div></div>
 <main>
   <section class="pane"><h2>Cameras</h2>
@@ -195,6 +205,17 @@ function renderLog(){
   el.innerHTML=ev.filter(e=>e.text||e.kind!=='tool').map(e=>`<div class="k-${esc(e.kind)}"><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
   if(atBottom) el.scrollTop=el.scrollHeight;
 }
+async function demoStart(){const r=await (await api('/api/demo/start',{note:$('demonote').value})).json();
+  if(!r.ok)alert(r.error);else if(r.audio_err)alert(r.audio_err);demoTick()}
+async function demoStop(keep){const r=await (await api('/api/demo/stop',{keep,note:$('demonote').value})).json();
+  if(r.ok){$('demonote').value='';$('demostat').textContent=`saved ${r.dir} (${mmss(r.seconds)})${keep?'':' · marked bad'}`}demoTick()}
+async function demoMark(){const w=prompt('Mark (optional words, e.g. "line-up done", "found hammer"):','')??'';await api('/api/demo/mark',{what:w||'mark'});demoTick()}
+async function demoTick(){try{const d=await (await fetch('/api/demo')).json(),on=d.recording;
+  $('demostart').style.display=on?'none':'';['demomark','demostop','demotoss'].forEach(i=>$(i).style.display=on?'':'none');
+  if(on)$('demostat').innerHTML=`<span style="color:#ff5a5a">● REC</span> ${d.dir} · ${mmss(d.elapsed_s)} · ${d.frames} photos · ${d.maps} maps · audio ${d.audio_kb} KB · ${d.marks} marks`+(d.audio_err?` · <span style="color:#ff5a5a">${d.audio_err}</span>`:'');
+  else if(!$('demostat').textContent.startsWith('saved'))$('demostat').textContent=`${d.today-1} demo(s) today`;
+}catch(e){}}
+setInterval(demoTick,2000);demoTick();
 async function tick(){
   try{
     S=await (await fetch('/api/state')).json();

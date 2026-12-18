@@ -265,6 +265,10 @@ class Rider:
             if s.role_of(cid) == "pilot":
                 n = self.zoom(m.get("factor"), m.get("x"), m.get("y"))
                 self.hub._push(cid, {"t": "rider_zoom_result", "ok": n > 0, "riders": n})
+                now = time.monotonic()  # pilot zooms are logged (demo recordings; a pinch sends many: 2 per second max)
+                if now - getattr(self, "_zoom_log_t", 0.0) >= 0.5:
+                    self._zoom_log_t = now
+                    log.info("pilot rider_zoom %s at %s,%s", m.get("factor"), m.get("x"), m.get("y"))
             return True
         if t == "rider_stream":
             if s.role_of(cid) == "pilot":

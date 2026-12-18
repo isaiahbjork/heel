@@ -298,6 +298,29 @@ struct DogAudioButtons: View {
 }
 
 
+/// Rider phone lens: tap toggles wide (1x) <-> ultrawide (0.5x). The label shows the lens it is on now.
+struct RiderLensButton: View {
+    @Environment(HubClient.self) private var hub
+
+    var body: some View {
+        if let cam = hub.state.cameras.first(where: { $0.isRiderBack }) {
+            let ultra = cam.lens == "ultrawide"
+            Button { hub.sendRiderLens(ultra ? "wide" : "ultrawide") } label: {
+                Text(ultra ? "0.5x" : "1x")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(ultra ? Tone.warning.fg : Tok.textPrimary)
+                    .frame(width: 40, height: 40)
+                    .glassPanel(Circle(), interactive: true)
+                    .frame(width: DS.Layout.touchTarget, height: DS.Layout.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(hub.role != "pilot")
+            .accessibilityLabel(ultra ? "Rider lens: ultrawide, switch to wide" : "Rider lens: wide, switch to ultrawide")
+        }
+    }
+}
+
 /// Flashlight: tap = rider phone light on / off; long press = brightness and the dog's own LEDs.
 struct RiderLightButton: View {
     @Environment(HubClient.self) private var hub
