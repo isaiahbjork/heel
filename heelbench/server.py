@@ -20,7 +20,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from .demo import Demo
+from .demo import MIC, Demo, mic_test, mics
 from .run import (AGENT_LOG, ITEM_KEYS, LIVE_LOG, PORT as HUB_PORT, ROOT, RUNS, STATE_TEXT, STATES, TASKS, cost, git_hash,
                   health, post)
 
@@ -644,6 +644,15 @@ def make_app() -> web.Application:
 
     async def h_demo_mark(req):
         return web.json_response(demo.mark(await req.json()))
+    async def h_mics(req):
+        return web.json_response({"mics": await asyncio.to_thread(mics), "default": MIC})
+
+    async def h_mictest(req):
+        if demo.dir is not None:
+            return web.json_response({"ok": False, "error": "recording: stop the demo first"})
+        return web.json_response(await asyncio.to_thread(mic_test, (await req.json()).get("mic") or MIC))
+    app.router.add_get("/api/mics", h_mics)
+    app.router.add_post("/api/mictest", h_mictest)
     app.router.add_get("/api/demo", h_demo_state)
     app.router.add_post("/api/demo/start", h_demo_start)
     app.router.add_post("/api/demo/stop", h_demo_stop)

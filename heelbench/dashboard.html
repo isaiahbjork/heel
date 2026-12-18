@@ -58,6 +58,8 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:5px;borde
   <b style="color:#ffb347">Demo recording</b>
   <span style="opacity:.8;font-size:13px">you drive + talk (Mac mic): pose, speed, photos, LiDAR map, audio</span>
   <input id="demonote" placeholder="note (where the items are, light, what you'll try)" style="flex:1;min-width:220px;padding:6px 8px;background:#0f151d;color:#ddd;border:1px solid #2c3a4b;border-radius:6px">
+  <select id="demomic" style="padding:6px;background:#0f151d;color:#ddd;border:1px solid #2c3a4b;border-radius:6px;max-width:220px"></select>
+  <button onclick="micTest()" id="mictest" style="background:#33475e;color:#fff;border:0;padding:8px 10px;border-radius:6px">Test mic (5 s)</button>
   <label style="font-size:13px;opacity:.9"><input type="checkbox" id="demofresh" checked> fresh map</label>
   <button id="demostart" onclick="demoStart()" style="background:#1f7a46;color:#fff;border:0;padding:8px 16px;border-radius:6px;font-weight:600">● Start demo</button>
   <button id="demomark" onclick="demoMark()" style="display:none;background:#33475e;color:#fff;border:0;padding:8px 12px;border-radius:6px">Mark</button>
@@ -206,7 +208,7 @@ function renderLog(){
   el.innerHTML=ev.filter(e=>e.text||e.kind!=='tool').map(e=>`<div class="k-${esc(e.kind)}"><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
   if(atBottom) el.scrollTop=el.scrollHeight;
 }
-async function demoStart(){const r=await (await api('/api/demo/start',{note:$('demonote').value,fresh_map:$('demofresh').checked})).json();
+async function demoStart(){const r=await (await api('/api/demo/start',{note:$('demonote').value,fresh_map:$('demofresh').checked,mic:$('demomic').value})).json();
   if(!r.ok)alert(r.error);else if(r.audio_err)alert(r.audio_err);demoTick()}
 async function demoStop(keep){const r=await (await api('/api/demo/stop',{keep,note:$('demonote').value})).json();
   if(r.ok){$('demonote').value='';$('demostat').textContent=`saved ${r.dir} (${mmss(r.seconds)})${keep?'':' · marked bad'}`}demoTick()}
@@ -216,6 +218,13 @@ async function demoTick(){try{const d=await (await fetch('/api/demo')).json(),on
   if(on)$('demostat').innerHTML=`<span style="color:#ff5a5a">● REC</span> ${d.dir} · ${mmss(d.elapsed_s)} · ${d.frames} photos · ${d.maps} maps · audio ${d.audio_kb} KB · ${d.marks} marks`+(d.audio_err?` · <span style="color:#ff5a5a">${d.audio_err}</span>`:'');
   else if(!$('demostat').textContent.startsWith('saved'))$('demostat').textContent=`${d.today-1} demo(s) today`;
 }catch(e){}}
+async function loadMics(){try{const d=await (await fetch('/api/mics')).json(),saved=localStorage.getItem('demomic');
+  $('demomic').innerHTML=d.mics.map(m=>`<option${m===(saved||d.default)?' selected':''}>${m}</option>`).join('')}catch(e){}}
+$('demomic')?.addEventListener('change',e=>{try{localStorage.setItem('demomic',e.target.value)}catch(_){}});
+async function micTest(){$('demostat').textContent='recording 5 s: talk now like you will outside…';$('mictest').disabled=true;
+  const r=await (await api('/api/mictest',{mic:$('demomic').value})).json();$('mictest').disabled=false;
+  $('demostat').innerHTML=r.ok?`mic test <b>${r.mic}</b>: average ${r.mean_db} dB, peak ${r.max_db} dB → <b style="color:${r.mean_db>-35?'#5f5':'#fb5'}">${r.verdict}</b>`:`mic test failed: ${r.error}`}
+loadMics();
 setInterval(demoTick,2000);demoTick();
 async function tick(){
   try{

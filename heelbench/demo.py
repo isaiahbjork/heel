@@ -35,6 +35,37 @@ MAP_EVERY_S = 10.0
 MIC = os.environ.get("HEELBENCH_MIC", "MacBook Pro Microphone")
 
 
+def mics() -> list[str]:
+    """The Mac's audio inputs, by name (ffmpeg avfoundation)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                       capture_output=True, text=True)
+    out, on = [], False
+    for line in r.stderr.splitlines():
+        if "audio devices" in line:
+            on = True
+            continue
+        if on and "] [" in line:
+            out.append(line.split("] ", 2)[-1].strip())
+    return out
+
+
+def mic_test(mic: str, seconds: float = 5.0) -> dict:
+    """Record a few seconds from that mic and measure it: mean / max level in dB (speech close to the mic is about
+    -30 / -5; under -45 mean is too quiet to transcribe well)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-f", "avfoundation", "-i", f":{mic}", "-t", str(seconds),
+                        "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True, timeout=seconds + 15)
+    mean = mx = None
+    for line in r.stderr.splitlines():
+        if "mean_volume" in line:
+            mean = float(line.split(":")[-1].replace("dB", ""))
+        if "max_volume" in line:
+            mx = float(line.split(":")[-1].replace("dB", ""))
+    if mean is None:
+        return {"ok": False, "error": r.stderr[-300:]}
+    verdict = "good" if mean > -35 else "quiet: get closer or talk louder" if mean > -48 else "too quiet / silent"
+    return {"ok": True, "mic": mic, "mean_db": mean, "max_db": mx, "verdict": verdict}
+
+
 class Demo:
     def __init__(self):
         self.dir: Path | None = None
@@ -74,8 +105,9 @@ class Demo:
         (d / "frames").mkdir(parents=True)
         (d / "map").mkdir()
         self.dir, self.t0, self.audio_err = d, time.time(), None
+        self.mic = str(body.get("mic") or MIC)
         meta = {"start_ts": self.t0, "fresh_map": self.reset, "note": str(body.get("note") or "")[:500], "light": body.get("light"),
-                "items": body.get("items"), "mic": MIC}
+                "items": body.get("items"), "mic": self.mic}
         (d / "meta.json").write_text(json.dumps(meta, indent=2))
         env = {**os.environ, "PYTHONPATH": str(ROOT)}
         self.procs["path"] = subprocess.Popen([PY, str(DEMOS / "record.py"), str(d)], cwd=ROOT, env=env,
@@ -84,7 +116,7 @@ class Demo:
                                                stdout=open(d / "state.log", "w"), stderr=subprocess.STDOUT)
         try:  # AAC mono 16 kHz is plenty for speech; -nostdin so a 'q' on stdin is the clean stop
             self.procs["audio"] = subprocess.Popen(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "avfoundation", "-i", f":{MIC}",
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "avfoundation", "-i", f":{self.mic}",
                  "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k", str(d / "audio.m4a")],
                 stdout=open(d / "audio.log", "w"), stderr=subprocess.STDOUT)
         except OSError as e:
