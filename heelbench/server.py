@@ -26,7 +26,7 @@ from .run import (AGENT_LOG, ITEM_KEYS, LIVE_LOG, PORT as HUB_PORT, ROOT, RUNS, 
 log = logging.getLogger("heelbench")
 HERE = Path(__file__).resolve().parent
 PORT = 8800
-MODELS = ("claude-opus-5-5", "claude-fable-5-2")
+MODELS = ("claude-opus-5-5", "claude-fable-5-2", "google/gemini-helium")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CFG = HERE / "runs" / "config.json"
 

@@ -114,7 +114,7 @@ function renderRun(){
       <div id="taskfields"></div>
       <div class="row"><div><label>Time limit (min)</label><input id="lim" type="number" value="${S.cfg.limit_min}"></div>
       <div><label>Seed (blank = random)</label><input id="seed"></div></div>
-      <div class="row"><div><label>Model</label><select id="model">${[['claude-opus-5-5','Opus 5.5'],['claude-fable-5-2','Fable 5.2']].map(([v,l])=>`<option value="${v}"${S.cfg.model===v?' selected':''}>${l}</option>`).join('')}</select></div>
+      <div class="row"><div><label>Model</label><select id="model">${[['claude-opus-5-5','Opus 5.5'],['claude-fable-5-2','Fable 5.2'],['google/gemini-helium','Gemini Helium (OpenRouter)']].map(([v,l])=>`<option value="${v}"${S.cfg.model===v?' selected':''}>${l}</option>`).join('')}</select></div>
       <div><label>Effort</label><select id="effort">${['low','medium','high','xhigh','max'].map(v=>`<option value="${v}"${S.cfg.effort===v?' selected':''}>${v==='xhigh'?'extra high':v}</option>`).join('')}</select></div></div><br>
       <button onclick="newRun()">New run</button>`;
     taskFields();

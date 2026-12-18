@@ -59,7 +59,8 @@ CAP_GRACE_CALLS = 3
 # 0.20, cache write 1.25 x input. Display / safety only.
 PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}  # Opus 5.5 $/MTok
 PRICES = {"claude-opus-5-5": PRICE,  # cache_write 5-min 1.25x input: UNVERIFIED for Opus 5.5
-          "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write": 10.0}}
+          "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write": 10.0},
+          "google/gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075, "cache_write": 1.5}}  # OpenRouter 12-18
 FAR_HIT_M = 6.0  # a drive-time detector hit further than this does not pause the drive (12-12: blue barrels 11 m off)
 HIT_SKIP_M = 1.5  # a hit this close to one Claude already rejected does not pause again
 LOOK_STEPS = 6  # 60 deg apart: the rider wide lens (~70 deg, UNVERIFIED) overlaps for a full 360
@@ -626,10 +627,29 @@ class Agent:
         return [{"type": "text", "text": self._frame_note(t, fid) + " (the event snapshot named in the task)"},
                 img_block(view)]
 
+    def _router(self):
+        """The OpenRouter client (Anthropic SDK pointed at OpenRouter), or None without a key."""
+        if getattr(self, "_or_client", None) is None:
+            key = read_key(OPENROUTER_KEY_PATH)
+            if key is None:
+                return None
+            import anthropic
+            self._or_client = anthropic.AsyncAnthropic(api_key=key, base_url=OPENROUTER_URL, max_retries=3,
+                                                       timeout=180.0,
+                                                       default_headers={"Authorization": f"Bearer {key}"})
+        return self._or_client
+
     async def _create(self, client, messages, t: Task | None = None):
         model = (t.model if t is not None and t.model else MODEL)
         effort = (t.effort if t is not None and t.effort else EFFORT)
         system, tools = PROFILES.get(t.profile if t is not None else "", (SYSTEM, TOOLS))
+        if not model.startswith("claude-"):  # OpenRouter: no Claude-only params (adaptive thinking, effort, betas)
+            rc = self._router()
+            if rc is None:
+                raise RuntimeError(f"no OpenRouter key in {OPENROUTER_KEY_PATH} for {model}")
+            return await rc.messages.create(
+                model=model, max_tokens=16000, tools=tools, messages=messages,
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}])
         kw = dict(model=model, max_tokens=32000 if effort in ("xhigh", "max") else 16000,
                   system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
                   tools=tools, messages=messages,
