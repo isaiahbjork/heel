@@ -64,7 +64,9 @@ CAP_GRACE_CALLS = 3
 PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}  # Opus 5.5 $/MTok
 PRICES = {"claude-opus-5-5": PRICE,  # cache_write 5-min 1.25x input: UNVERIFIED for Opus 5.5
           "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write": 10.0},
-          "google/gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075, "cache_write": 1.5}}  # OpenRouter 12-18
+          "google/gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075, "cache_write": 1.5},  # OpenRouter 12-18
+          "thinkingmachines/inkling-2-mini": {"input": 0.025, "output": 0.099, "cache_read": 0.012, "cache_write": 0.025},
+          "thinkingmachines/inkling-2-small": {"input": 0.15, "output": 0.5, "cache_read": 0.03, "cache_write": 0.15}}
 FAR_HIT_M = 6.0  # a drive-time detector hit further than this does not pause the drive (12-12: blue barrels 11 m off)
 HIT_SKIP_M = 1.5  # a hit this close to one Claude already rejected does not pause again
 LOOK_STEPS = 6  # 60 deg apart: the rider wide lens (~70 deg, UNVERIFIED) overlaps for a full 360
