@@ -1,4 +1,4 @@
-"""Manual demo sessions for the search fine-tune (Isaiah drives the dog and talks; 12-18).
+"""Manual demo sessions for the search fine-tune (a person drives the dog and talks; 12-18).
 
 One Start / Stop on the bench dashboard records, into heelbench/demos/<stamp>-demo<n>/:
 - path.jsonl + frames/   pose 2 Hz + a rider-back 1280 px photo every 1.5 s (demos/record.py)
@@ -6,7 +6,7 @@ One Start / Stop on the bench dashboard records, into heelbench/demos/<stamp>-de
                          (demos/record_state.py)
 - map/<t>.json           the hub's LiDAR map every MAP_EVERY_S (what the agent's map_image is drawn from)
 - grid.jsonl             the hub's 8 m obstacle grid (floor / obstacle, what the wall finder reads) every 2 s
-- audio.m4a              the Mac microphone: Isaiah explaining what he does and why (transcribed later)
+- audio.m4a              the Mac microphone: the driver explaining what he does and why (transcribed later)
 - hub.log                the hub's log for the window: the pilot's app commands (tight, lens, zoom, light...)
 - marks.jsonl            "mark" button presses (a moment worth a note: a line-up done, an item found)
 - meta.json              start / stop wall-clock times (audio t = 0 at start_ts), note, item spots
