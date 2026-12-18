@@ -82,6 +82,8 @@ GATE_MAX = 2  # refusals per note before "searched" is accepted as partial
 LINE_OFF_M = 0.35  # where to put the lens: this far off the wall
 LINE_BACK_M = 1.0  # and this far out along the wall from the thing
 LINE_PERP_MAX = 0.8  # a line shot: lens no further off the wall than this
+LEAVE_R = 4.0  # search: no go_to further than this from a wall object with line shots missing, while near it
+LEAVE_LAST_S = 150.0  # ...except in the last 2.5 min
 WAIT_MAX_S = 120.0
 EXPLORE_UNSEEN = os.environ.get("GO2AGENT_EXPLORE_UNSEEN", "1") != "0"  # drive into never-seen floor without pausing
 STALL_S = float(os.environ.get("GO2AGENT_STALL_S", "10"))  # wait() returns early when a drive makes no progress
@@ -1197,6 +1199,57 @@ class Agent:
         self._spawn(t, self._route_next(t, t.route_gen))
         return _append(c, ("first waypoint skipped, the route goes on. " if err else "") + note)
 
+    def _left_s(self, t: Task) -> float | None:
+        return None if not t.limit_min else t.limit_min * 60.0 - (time.time() - t.t0)
+
+    async def _wall_todo(self, t: Task, near_xy=None, r: float = 99.0) -> list[tuple[dict, list]]:
+        """Notebook objects at a wall whose down-the-line photos are still missing (optionally only those within r
+        of near_xy), nearest first, with the missing line-up spots."""
+        if near_xy is None:
+            cand = self._todo(t)
+        else:
+            cand = [n for n in self._todo(t) if math.hypot(n["x"] - near_xy[0], n["y"] - near_xy[1]) <= r]
+        if not cand:
+            return []
+        occ = await self._wall_occ()
+        out = []
+        for n in cand:
+            lu = self._line_up(t, n["x"], n["y"], occ)
+            if lu:
+                out.append((n, lu))
+        return out
+
+    async def _leave_check(self, t: Task, x, y) -> str | None:
+        """12-18: the agent took a few photos at the side-yard bins, drove off, then marked them searched; the
+        refusals came after it had left and it answered "that's fine". A search does not leave an object at a wall
+        with line shots missing: go_to further than LEAVE_R from it is refused (moves near it are fine). Way out:
+        the line shots, or map_note blocked with the reason. Off in the last LEAVE_LAST_S of the time."""
+        if t.profile != "search" or self.plan_only():
+            return None
+        left = self._left_s(t)
+        if left is not None and left < LEAVE_LAST_S:
+            return None
+        p = self.pose()
+        if not p:
+            return None
+        try:
+            x, y = float(x), float(y)
+        except (TypeError, ValueError):
+            return None
+        here = [(n, lu) for n, lu in await self._wall_todo(t, (p["x"], p["y"]), LEAVE_R)
+                if math.hypot(n["x"] - x, n["y"] - y) > LEAVE_R]
+        if not here:
+            return None
+        rows = "; ".join(f"'{n['name']}': " + ", ".join(
+            f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) face(yaw_deg={e['face_yaw_deg']})"
+            for e in lu) for n, lu in here[:3])
+        return ("not moving away yet: you are next to object(s) at a wall whose gap you have not photographed down "
+                f"the wall line: {rows}. Do them now, while you are here: set_tight(true), go_to the spot, face that "
+                "heading (parallel to the wall), nudge forward 0.2-0.3 m at a time until the brake stops you, shimmy "
+                "toward the wall in 0.1 m nudges, rider_photo(lens=ultrawide), tilt(15) + rider_photo, tilt(0), look "
+                "at the photo; then map_note it searched. Moves near it are allowed. If a spot cannot be reached, "
+                "map_note the object blocked with the reason (gap_check / clearance numbers).")
+
     async def _go_to(self, t: Task, x, y, stop_m: float = 0.0, plan=None, sure: bool = False,
                      accept_route: bool = False, _gen: int | None = None):
         x, y, stop_m = float(x), float(y), max(0.0, min(3.0, float(stop_m or 0.0)))
@@ -2109,7 +2162,9 @@ class Agent:
                 f"the object, set_tight(true), nudge forward in 0.2-0.3 m steps until the brake stops you, then "
                 f"nudge sideways toward the wall in 0.1 m steps (the LiDAR brake protects it) so the lens looks "
                 f"straight into the gap; rider_photo(lens=ultrawide), tilt(15) + rider_photo, tilt(0). Look at "
-                f"the photo before you move on. Until every open end is done keep it 'seen'.")
+                f"the photo before you move on. This is not advice: do it now, before anything else; the harness will not let the dog "
+                f"drive away from it or report while it is missing. If an end cannot be reached, map_note it blocked "
+                f"with the reason.")
 
     async def tool_map_note(self, t: Task, name: str, status: str, kind: str = "object", x: float | None = None,
                             y: float | None = None, note: str = "", frame: int | None = None):
@@ -2135,7 +2190,17 @@ class Agent:
             why = await self._searched_check(t, name, kind, x, y)
             if why:
                 k = t.gate[name.lower()] = t.gate.get(name.lower(), 0) + 1
-                if k <= GATE_MAX:
+                at_wall = "DOWN THE WALL LINE" in why  # no partial pass for these: line shots, or blocked
+                if at_wall and t.profile == "search" and not self.plan_only() and (t.route or t.drive is not None):
+                    # 12-18: it marked the bins after driving off and the drive went on; stop it here
+                    p = self.pose()
+                    if p and math.hypot(p["x"] - x, p["y"] - y) <= 2 * LEAVE_R:
+                        self._route_clear(t)
+                        await self._drop_drive(t)
+                        t.goal_active = True
+                        await self._stop_goal()
+                        why += " (Your drive was stopped: go back and get those photos first.)"
+                if k <= GATE_MAX or at_wall:
                     if old is None:  # keep it on the list as still to do
                         t.notebook.append({"name": name, "kind": kind, "status": "seen", "x": x, "y": y,
                                            "note": str(note)[:200], "frame": frame,
@@ -2654,6 +2719,17 @@ class Agent:
         todo = self._todo(t)
         left = None if not t.limit_min else t.limit_min * 60.0 - (time.time() - t.t0)
         missing = not t.tagged or re.search(r"not found|n't find|could not find|couldn't find|missing|no sign of", text, re.I)
+        if missing and t.profile == "search" and not self.plan_only() and (left is None or left > LEAVE_LAST_S):
+            walls = await self._wall_todo(t)
+            if walls:  # every time, not once: an item still missing is most likely in one of these gaps
+                n, lu = walls[0]
+                return (f"not reported yet: {len(walls)} object(s) at a wall still lack their down-the-line photos "
+                        f"({', '.join(w[0]['name'] for w in walls[:6])}) and {left / 60.0 if left else 0:.1f} min are "
+                        f"left. Nearest: '{n['name']}': " + ", ".join(
+                            f"from the {e['from_end']} end go_to({e['go_to'][0]}, {e['go_to'][1]}) "
+                            f"face(yaw_deg={e['face_yaw_deg']})" for e in lu)
+                        + ". Line up parallel to the wall there, nudge in, shimmy toward the wall, ultrawide photo. "
+                          "Or map_note it blocked with the reason."), True
         if todo and missing and (left is None or left > 90) and not t.__dict__.get("_todo_nag") and not self.plan_only():
             t.__dict__["_todo_nag"] = True  # once: 12-17 runs reported "not found" with the bins never looked behind
             return (f"not reported yet: {len(todo)} object(s) in your notebook still have no close look from two "

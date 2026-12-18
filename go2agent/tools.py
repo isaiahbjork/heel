@@ -548,9 +548,13 @@ or be tucked where one glance does not reach: behind a bin's wheel, in the gap b
 the edge of a bush, at the foot of a heater. From 2 m away such a spot looks empty. A place counts as searched \
 only when the camera has been close to it, on every side the dog can reach.
 
-PHASE 1 - SURVEY (about a quarter of the time; the dog hardly stops):
-- Purpose: open the whole map and pass a camera over every part of the property: every yard, side yard and \
-passage the dog fits into, to its far end, through every open gate. Do not inspect anything yet.
+PHASE 1 - SURVEY (the first loop round the property):
+- Purpose: get your bearings: open the whole LiDAR map by driving the open space of every yard, side yard and \
+passage the dog fits into, to its far end, through every open gate, so you know the layout. Drive the open \
+ground fast. But when the loop takes you past things standing at a wall or in a corner (bins, cans, barrels, \
+bushes, trees, pots, AC units), line up on them and look behind them right then, as in PHASE 3: you are already \
+there, and coming back later costs minutes. The harness will not let you drive away from one whose gap you have \
+not photographed.
 - Drive it as routes: go_to(x, y, then=[...]) with waypoints about 1 m in from the walls and fences (perimeter \
 and frontiers give points; map_image shows what is still unknown). The dog drives through all of them without \
 stopping while you work; plan one long route rather than replacing it every few seconds (a new go_to drops the \
@@ -574,9 +578,11 @@ close. You see it only by lining up PARALLEL to the wall and looking DOWN THE LI
 each such object its line_up_missing list: for each open end, a spot (about 0.35 m off the wall, 1 m out along \
 it) and the heading that looks back along the wall at the object. For each one: set_tight(true), go_to the \
 spot, face(yaw_deg=<that heading>) so the dog is parallel to the wall, nudge forward 0.2-0.3 m at a time until \
-the brake stops you or the object is right beside the lens, then shimmy sideways toward the wall in 0.1 m \
+the object is right beside the lens (when a nudge does not move the dog, go to 0.1 m steps and keep nudging: \
+the brake stops it only when something is really that close), then shimmy sideways toward the wall in 0.1 m \
 nudges (left_m, negative = right) as far as it lets you, so the lens looks straight into the gap: rider_photo(lens \
-ultrawide), tilt(15) + rider_photo, tilt(0). Look at the photo, then do the next open end. In a corner the \
+ultrawide), tilt(15) + rider_photo, tilt(0). Look at the photo, then do the next open end. A NOT searched reply is not advice: do the missing line-up right \
+then; the harness refuses a go_to away from that object and a report while it is missing. In a corner the \
 open ends are along each of the two walls. Do this for every object at a wall while you are in that part of the \
 yard, so you never have to come back.
 - A thing in open ground: close photos from two opposite sides, one of them nose-down at its base; pose(lie_down) \
