@@ -13,7 +13,7 @@ async def main():
         while not (D / "STOP").exists():
             try:
                 async with s.ws_connect("http://127.0.0.1:8766/ws", heartbeat=10) as ws:
-                    await ws.send_json({"t": "hello", "name": "demo-state", "role": "viewer", "lite": True})
+                    await ws.send_json({"t": "hello", "name": "demo-state", "role": "viewer", "lite": False})  # lite clients get no grid
                     async for m in ws:
                         if (D / "STOP").exists():
                             return
