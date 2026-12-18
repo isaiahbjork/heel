@@ -15,9 +15,9 @@ import math
 
 import numpy as np
 
-PX_MAX = 900  # longest side of the map area
+PX_MAX = 1150  # longest side of the map area (the API scales images to 1568 px max: stays sharp)
 MARGIN = 34
-LEGEND_H = 46
+LEGEND_H = 52
 MIN_SPAN = 8.0  # m
 MAX_SPAN = 40.0
 
@@ -55,7 +55,7 @@ def grid_cells(grid: dict | None):
 
 def coverage_cells(cov: dict | None):
     """/memory/coverage json -> (seen[h, w] rows = y, res, ox, oy) or None (layout as the grid msg). Frame: the
-    PROTOCOL.md says "same grid frame/extent as the map cloud" = M unless the json says "frame": "odom"."""
+    brief says "same grid frame/extent as the map cloud" = M unless the json says "frame": "odom"."""
     if not cov or "b64" not in cov:
         return None
     try:
@@ -65,9 +65,30 @@ def coverage_cells(cov: dict | None):
     return a > 0, float(cov["res"]), float(cov["origin"][0]), float(cov["origin"][1])
 
 
+def _local_ground(pts: np.ndarray, cell: float = 0.25, win: int = 4) -> np.ndarray:
+    """Per point, the ground height around it: the lowest point within about win * cell metres (a yard slopes,
+    and the map's ground is not one number)."""
+    ij = np.floor(pts[:, :2] / cell).astype(np.int64)
+    ij -= ij.min(0)
+    h, w = int(ij[:, 1].max()) + 1, int(ij[:, 0].max()) + 1
+    # each cell's median height (a stray low return does not drag the ground down), then the lowest median nearby
+    key = ij[:, 1] * w + ij[:, 0]
+    o = np.lexsort((pts[:, 2], key))
+    ks, zs = key[o], pts[o, 2]
+    starts = np.r_[0, np.nonzero(np.diff(ks))[0] + 1]
+    ends = np.r_[starts[1:], len(ks)]
+    zmin = np.full((h, w), np.inf)
+    zmin.flat[ks[starts]] = zs[(starts + ends) // 2]
+    g = zmin.copy()
+    for _ in range(win):  # grow the minimum outward: a min filter of (2 win + 1) cells
+        p = np.pad(g, 1, constant_values=np.inf)
+        g = np.minimum.reduce([p[1:-1, 1:-1], p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]])
+    return g[ij[:, 1], ij[:, 0]]
+
+
 def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=(), hits=(), viewpoints=(),
            planned=(), path=(), target=None, ground_z: float | None = None, title: str = "",
-           cameras=()) -> tuple[bytes, dict]:
+           cameras=(), walls=()) -> tuple[bytes, dict]:
     """PNG bytes + meta {x0, y0, x1, y1, px_per_m} of the drawn extent. cameras: extcams.placed() dicts (odom):
     each with a pos gets an icon + view cone, each with a footprint its ground polygon, labelled."""
     from PIL import Image, ImageDraw
@@ -138,12 +159,11 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
     occ = np.zeros((H, W), bool)
     known = np.zeros((H, W), bool)
     if pts is not None and len(pts):
-        gz = ground_z if ground_z is not None else float(np.percentile(pts[:, 2], 5))
         cell = max(1, int(round(0.1 * ppm)))
         i = ((pts[:, 0] - x0) * ppm).astype(int)
         j = ((y1 - pts[:, 1]) * ppm).astype(int)
         ok = (i >= 0) & (j >= 0) & (i < W) & (j < H)
-        hgt = pts[:, 2] - gz
+        hgt = pts[:, 2] - _local_ground(pts)  # 12-18: one ground level for a sloped yard made the floor "obstacle"
         for sel, arr in ((ok, known), (ok & (hgt > 0.1) & (hgt < 1.6), occ)):
             for di in range(cell):
                 for dj in range(cell):
@@ -155,15 +175,16 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
         occ |= st == 2
     base[known] = 255
     if cv is not None:
+        # 12-18: a green tint over everything the camera saw covered the whole yard by mid-run and hid floor vs
+        # wall. Now the floor the cameras have NOT looked at yet stands out (pale yellow); looked-at floor is white.
         seen = sample(cv, cov_T).astype(bool)
-        base[seen & ~occ] = (200, 238, 200)
-        base[seen & ~occ & ~known] = (175, 205, 175)
+        base[known & ~seen & ~occ] = (255, 236, 160)
     base[occ] = (20, 20, 20)
 
     im = Image.new("RGB", (W + 2 * MARGIN, H + 2 * MARGIN + LEGEND_H), (255, 255, 255))
     im.paste(Image.fromarray(base), (MARGIN, MARGIN))
     d = ImageDraw.Draw(im)
-    f, fs, fb = _font(13), _font(11), _font(15)
+    f, fs, fb = _font(15), _font(13), _font(17)
     # grid
     step = 1 if max(sx, sy) <= 14 else 2 if max(sx, sy) <= 30 else 5
     for gx in range(math.ceil(x0), math.floor(x1) + 1):
@@ -232,10 +253,29 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
         d.ellipse([X - 9, Y - 9, X + 9, Y + 9], outline=(240, 130, 0), width=2)
         if p.get("n") is not None:
             d.text((X, Y), str(p["n"]), fill=(200, 100, 0), font=fs, anchor="mm")
-    for k, p in enumerate(viewpoints, 1):
+    vps = list(viewpoints)
+    for k, p in list(enumerate(vps, 1))[-5:]:  # the last few only: a trail of 20 numbered dots buried the map
         X, Y = P(float(p["x"]), float(p["y"]))
-        d.ellipse([X - 9, Y - 9, X + 9, Y + 9], fill=(245, 140, 20), outline=(255, 255, 255))
+        d.ellipse([X - 7, Y - 7, X + 7, Y + 7], fill=(245, 140, 20), outline=(255, 255, 255))
         d.text((X, Y), str(p.get("n", k)), fill=(255, 255, 255), font=fs, anchor="mm")
+    # things standing at walls (the harness's list): ring + "#id", line-up spots as arrows that face the way to look
+    wcol = {"pending": (220, 0, 120), "judging": (200, 120, 0), "done": (0, 150, 60), "blocked": (110, 110, 110),
+            "unfinished": (110, 110, 110)}
+    for w in walls:
+        col = wcol.get(w.get("status"), (220, 0, 120))
+        X, Y = P(float(w["x"]), float(w["y"]))
+        r = max(8.0, 0.5 * float(w.get("len") or 0.5) * ppm)
+        d.ellipse([X - r, Y - r, X + r, Y + r], outline=col, width=3)
+        lab = f"#{w['id']}" + (" ok" if w.get("status") == "done" else "")
+        d.text((X + r + 3, Y - r), lab, fill=col, font=fb, anchor="lm", stroke_width=3, stroke_fill=(255, 255, 255))
+        for e in w.get("lineups") or []:
+            sx, sy = P(float(e["go_to"][0]), float(e["go_to"][1]))
+            a = math.radians(float(e["face_yaw_deg"]))
+            tip = (sx + 18 * math.cos(a), sy - 18 * math.sin(a))
+            d.line([(sx, sy), tip], fill=col, width=3)
+            d.polygon([tip, (tip[0] - 8 * math.cos(a - 0.5), tip[1] + 8 * math.sin(a - 0.5)),
+                       (tip[0] - 8 * math.cos(a + 0.5), tip[1] + 8 * math.sin(a + 0.5))], fill=col)
+            d.ellipse([sx - 4, sy - 4, sx + 4, sy + 4], fill=col, outline=(255, 255, 255))
     # target
     if target:
         X, Y = P(float(target["x"]), float(target["y"]))
@@ -255,15 +295,18 @@ def render(pose: dict | None, *, grid=None, cloud=None, coverage=None, places=()
         d.text((X, Y + 14), "dog", fill=(170, 0, 0), font=fs, anchor="mt", stroke_width=2, stroke_fill=(255, 255, 255))
     # legend
     ly = MARGIN + H + 22
-    items = [((255, 255, 255), "floor seen by LiDAR"), ((150, 150, 150), "unknown"), ((20, 20, 20), "obstacle"),
-             ((200, 238, 200), "camera has seen"), ((245, 140, 20), "viewpoint"), ((30, 90, 220), "place"),
-             ((230, 30, 30), "dog")] + ([((0, 130, 160), "fixed camera + view")] if cameras else [])
+    items = [((255, 255, 255), "floor"), ((255, 236, 160), "floor no camera has looked at"),
+             ((150, 150, 150), "unknown"), ((20, 20, 20), "wall / obstacle"), ((230, 30, 30), "dog")] \
+        + ([((220, 0, 120), "#n thing at a wall, arrow = line-up spot + way to face"), ((0, 150, 60), "done")]
+           if walls else []) + ([((30, 90, 220), "place / note")] if places else []) \
+        + ([((0, 130, 160), "fixed camera + view")] if cameras else [])
     lx = MARGIN
     for col, name in items:
         d.rectangle([lx, ly, lx + 12, ly + 12], fill=col, outline=(80, 80, 80))
         d.text((lx + 16, ly + 6), name, fill=(30, 30, 30), font=fs, anchor="lm")
         lx += 22 + int(d.textlength(name, font=fs))
-    d.text((MARGIN, ly + 22), f"odom frame, metres; +x right, +y up; grid {step} m. {title}"[:140], fill=(30, 30, 30), font=fs)
+    d.text((MARGIN, ly + 22), f"metres, +x right, +y up, grid {step} m. Point at a pixel to go there."[:140],
+           fill=(30, 30, 30), font=fs)
     if not (pts is not None and len(pts)) and g is None:
         d.text((MARGIN + 8, MARGIN + 8), "no map yet: the dog has not scanned anything", fill=(0, 0, 0), font=fb)
     out = io.BytesIO()

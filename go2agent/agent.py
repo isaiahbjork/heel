@@ -963,22 +963,17 @@ class Agent:
         mark = {"seen": "todo", "candidate": "?", "searched": "ok", "not_it": "x", "found": "FOUND", "blocked": "blocked"}
         notes = [{"name": f"[{mark.get(n['status'], n['status'])}] {n['name']}"[:24], "x": n["x"], "y": n["y"]}
                  for n in t.notebook]  # your own notebook, drawn like places
+        walls = []
         if self._searching(t) and not t.walls_off:  # the harness's list of things at walls, and where to line up
             await self._wall_scan(t, "map")
-            for o in t.walls.objs:
-                tag = {"pending": "WALL todo", "judging": "WALL judging", "done": "WALL ok", "blocked": "WALL blocked",
-                       "unfinished": "WALL unfinished"}[o["status"]]
-                notes.append({"name": f"[{tag}] #{o['id']}", "x": o["x"], "y": o["y"]})
-            for o in t.walls.pending(pose["x"], pose["y"])[:5]:
-                for e in Ledger.line_up(o):
-                    notes.append({"name": f"line-up #{o['id']} face {e['face_yaw_deg']}", "x": e["go_to"][0],
-                                  "y": e["go_to"][1]})
+            walls = [{"id": o["id"], "x": o["x"], "y": o["y"], "len": o.get("len"), "status": o["status"],
+                      "lineups": Ledger.line_up(o) if o["status"] == "pending" else []} for o in t.walls.objs]
         png, meta = await asyncio.to_thread(
             mapimg.render, pose, grid=self.hub.grid, cloud=cloud, coverage=cov, places=list(places) + notes,
             hits=t.mem_hits,
             viewpoints=t.viewpoints, planned=[{**p, "n": len(t.viewpoints) + k} for k, p in enumerate(t.planned, 1)],
             path=d.get("path") or [], target=target, ground_z=(cloud or {}).get("ground_z"), title=t.text[:60],
-            cameras=cams)
+            cameras=cams, walls=walls)
         info = {"dog": {k: round(v, 2) for k, v in pose.items()}, "extent": {k: float(v) for k, v in meta.items()},
                 "places": [p.get("name") for p in places][:20], "notebook_drawn": len(notes),
                 "coverage": cov is not None,
