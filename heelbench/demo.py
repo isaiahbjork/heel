@@ -38,6 +38,7 @@ MIC = os.environ.get("HEELBENCH_MIC", "MacBook Pro Microphone")
 class Demo:
     def __init__(self):
         self.dir: Path | None = None
+        self.reset = False
         self.procs: dict[str, subprocess.Popen] = {}
         self.task: asyncio.Task | None = None
         self.t0 = 0.0
@@ -60,10 +61,20 @@ class Demo:
             return {"ok": False, "error": "already recording " + self.dir.name}
         self.n_today = len([d for d in DEMOS.glob(time.strftime("%Y%m%d") + "-*-demo*") if d.is_dir()]) + 1
         d = DEMOS / f"{time.strftime('%Y%m%d-%H%M%S')}-demo{self.n_today}"
+        self.reset = body.get("fresh_map", True) is not False
+        if self.reset:  # start like an agent run: empty map + blank memory (the bench's own clean slate)
+            from .run import post
+            try:
+                r = await asyncio.to_thread(post, "/bench/reset", {"cold": True, "watch": "off", "run": d.name})
+            except Exception as e:
+                return {"ok": False, "error": f"could not clear the hub map: {e}"}
+            if isinstance(r, dict) and (r.get("ok") is False or r.get("error")):
+                return {"ok": False, "error": f"could not clear the hub map: {r.get('error') or r.get('reason')}"}
+            await asyncio.sleep(4.0)  # the planner restarts with the fresh map
         (d / "frames").mkdir(parents=True)
         (d / "map").mkdir()
         self.dir, self.t0, self.audio_err = d, time.time(), None
-        meta = {"start_ts": self.t0, "note": str(body.get("note") or "")[:500], "light": body.get("light"),
+        meta = {"start_ts": self.t0, "fresh_map": self.reset, "note": str(body.get("note") or "")[:500], "light": body.get("light"),
                 "items": body.get("items"), "mic": MIC}
         (d / "meta.json").write_text(json.dumps(meta, indent=2))
         env = {**os.environ, "PYTHONPATH": str(ROOT)}
@@ -127,6 +138,12 @@ class Demo:
             if p.poll() is None:
                 p.terminate()
         self.procs = {}
+        if self.reset:
+            from .run import post
+            try:
+                await asyncio.to_thread(post, "/bench/end", {})
+            except Exception:
+                log.warning("demo: /bench/end failed", exc_info=True)
         try:  # the hub's log for this window: the pilot's app commands (tight, lens, zoom, light, actions, goals)
             t0, t1 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t0)), time.strftime("%Y-%m-%d %H:%M:%S")
             with open(ROOT / "go2hub" / "captures" / "live.log", errors="ignore") as f, open(d / "hub.log", "w") as out:
