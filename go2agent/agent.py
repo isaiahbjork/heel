@@ -2191,7 +2191,7 @@ class Agent:
                 f"with the reason.")
 
     async def _judge_searched(self, t: Task, name: str, x: float, y: float, note: str, geo: str | None):
-        """12-18 (Isaiah): an Opus judge looks at the photos and decides 'searched'. Geometry cannot tell an end that
+        """12-18: an Opus judge looks at the photos and decides 'searched'. Geometry cannot tell an end that
         is physically blocked (blue bin against the house wall: one clean line shot, the other end has no room)
         from one that was skipped. Returns (ok, reason) or None when no judge (no client / no photos / API error:
         the geometry rule decides)."""
