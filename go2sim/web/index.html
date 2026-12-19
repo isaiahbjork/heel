@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>go2sim</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px -apple-system,system-ui,sans-serif;overflow:hidden}
+  #view{position:absolute;inset:0}
+  #hud{position:absolute;left:12px;top:12px;background:rgba(0,0,0,.55);padding:8px 10px;border-radius:8px;line-height:1.5;max-width:420px}
+  #map{position:absolute;right:12px;top:12px;border:1px solid #444;border-radius:6px;background:#888}
+  b{color:#ffb347} kbd{background:#333;border-radius:3px;padding:0 4px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+ "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head><body>
+<canvas id="view"></canvas><canvas id="map" width="300" height="300"></canvas>
+<div id="hud"></div>
+<script type="module">
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
+
+// ---- the rider phone camera: 1280x720 like the real stills' stream, wide 69 deg / ultrawide 106 deg (horizontal)
+const W = 1280, H = 720, CAM_H = 0.45, CAM_FWD = 0.30;
+const HFOV = {wide: 69, ultrawide: 106};
+const vfov = h => 2 * Math.atan(Math.tan(h * Math.PI / 360) * H / W) * 180 / Math.PI;
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({canvas, antialias: true, preserveDrawingBuffer: true});
+renderer.setPixelRatio(1);
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.1;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(vfov(HFOV.wide), W / H, 0.05, 80);
+let lens = 'wide';
+
+// world (x east, y north) -> three (x, -z); up = +y
+const P = (x, y, z = 0) => new THREE.Vector3(x, z, -y);
+
+// ---- materials from Poly Haven (CC0)
+const tl = new THREE.TextureLoader();
+function pbr(role, rep = 1, opts = {}) {
+  const ld = (n, srgb) => {const t = tl.load(`/assets/tex/${role}/${n}.jpg`); t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(rep, rep); t.anisotropy = 8; if (srgb) t.colorSpace = THREE.SRGBColorSpace; return t};
+  return new THREE.MeshStandardMaterial({map: ld('diff', true), normalMap: ld('nor'), roughnessMap: ld('rough'), ...opts});
+}
+const MAT_SIZE = {gravel: 0.45, pebbles: 0.3, stucco: 2.0, block: 1.6, planks: 1.5, rust: 1.0, paving: 2.0};
+const mats = {};
+const mat = (role, sx, sy) => { // a material tiled for a surface of sx x sy metres
+  const k = `${role}:${sx.toFixed(1)}:${sy.toFixed(1)}`;
+  if (!mats[k]) {const m = pbr(role, 1); for (const t of [m.map, m.normalMap, m.roughnessMap]) t.repeat.set(sx / MAT_SIZE[role], sy / MAT_SIZE[role]); mats[k] = m}
+  return mats[k];
+};
+
+// ---- sky + sun
+new RGBELoader().load('/assets/sky.hdr', t => {t.mapping = THREE.EquirectangularReflectionMapping; scene.environment = t; scene.background = t; scene.environmentIntensity = 1.3});
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.6);
+sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.02;
+scene.add(sun, sun.target);
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x9a8570, 0.9));
+
+// ---- models (glTF, Poly Haven)
+const gl = new GLTFLoader(); const models = {};
+const loadModel = id => models[id] ??= new Promise(res => gl.load(`/assets/models/${id}/${id}.gltf`, g => {
+  g.scene.traverse(o => {if (o.isMesh) {o.castShadow = o.receiveShadow = true}}); res(g.scene)}, undefined, () => res(null)));
+
+// wheelie bin from shapes (no CC0 model): tapered body, lid, two wheels
+function wheelieBin(color) {
+  const g = new THREE.Group();
+  const plastic = new THREE.MeshStandardMaterial({color, roughness: 0.55, metalness: 0});
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.30, 1.0, 4, 1), plastic);
+  body.rotation.y = Math.PI / 4; body.scale.set(1, 1, 1.15); body.position.y = 0.55;
+  const lid = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.05, 0.78), plastic); lid.position.set(0, 1.08, 0.02);
+  const tyre = new THREE.MeshStandardMaterial({color: 0x1a1a1a, roughness: 0.9});
+  for (const sx of [-0.27, 0.27]) {const w = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.05, 20), tyre);
+    w.rotation.z = Math.PI / 2; w.position.set(sx, 0.1, 0.33); g.add(w)}
+  g.add(body, lid); g.traverse(o => {if (o.isMesh) o.castShadow = o.receiveShadow = true});
+  return g;
+}
+
+const SCALE = {flathead_screwdriver: 1, cross_pein_hammer: 1, barrel_03: 1, metal_trash_can: 1, fern_02: 1.4,
+  fir_sapling: 0.9, compost_bags: 1, garden_hose_wall_mounted_01: 1, crystalline_iceplant: 2.5};
+let world = null, Y = null, colliders = [];
+
+async function build(seed) {
+  if (world) scene.remove(world);
+  world = new THREE.Group(); scene.add(world); colliders = [];
+  Y = await (await fetch('/yard?seed=' + seed)).json();
+  // ground
+  for (const gnd of Y.grounds) {
+    const shape = new THREE.Shape(gnd.poly.map(([x, y]) => new THREE.Vector2(x, y)));
+    const geo = new THREE.ShapeGeometry(shape); geo.rotateX(-Math.PI / 2);
+    const uv = geo.attributes.uv, pos = geo.attributes.position;
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) / MAT_SIZE[gnd.mat], -pos.getZ(i) / MAT_SIZE[gnd.mat]);
+    const m = pbr(gnd.mat, 1); const mesh = new THREE.Mesh(geo, m);
+    mesh.position.y = gnd.mat === 'paving' ? 0.012 : 0; mesh.receiveShadow = true; world.add(mesh);
+  }
+  // walls
+  for (const w of Y.walls) {
+    const [ax, ay] = w.a, [bx, by] = w.b, L = Math.hypot(bx - ax, by - ay);
+    const role = w.mat === 'gate' ? 'planks' : w.mat;
+    const box = new THREE.Mesh(new THREE.BoxGeometry(L, w.h, w.t), mat(role, L, w.h));
+    box.position.copy(P((ax + bx) / 2, (ay + by) / 2, w.h / 2)); box.rotation.y = Math.atan2(by - ay, bx - ax);
+    box.castShadow = box.receiveShadow = true; world.add(box);
+    if (w.mat === 'gate') { // rusty frame bars on the gate
+      for (const z of [0.15, w.h - 0.1]) {const bar = new THREE.Mesh(new THREE.BoxGeometry(L, 0.05, w.t + 0.04), mat('rust', L, 0.1));
+        bar.position.copy(P((ax + bx) / 2, (ay + by) / 2, z)); bar.rotation.y = box.rotation.y; bar.castShadow = true; world.add(bar)}
+    }
+    colliders.push({seg: [ax, ay, bx, by], r: w.t / 2});
+  }
+  // things
+  for (const o of [...Y.objects, ...Y.items]) {
+    let m;
+    if (o.type === 'bin_blue') m = wheelieBin(0x1f5fbf);
+    else if (o.type === 'bin_black') m = wheelieBin(0x222222);
+    else {const src = await loadModel(o.type); if (!src) continue; m = src.clone(true); m.scale.setScalar(SCALE[o.type] ?? 1)}
+    m.position.copy(P(o.x, o.y, 0)); m.rotation.y = o.yaw ?? 0;
+    if (o.type === 'flathead_screwdriver' || o.type === 'cross_pein_hammer') {m.rotation.z = Math.PI / 2; m.position.y = 0.02}
+    world.add(m);
+    if (o.r) colliders.push({pt: [o.x, o.y], r: o.r});
+  }
+  // sun over the yard, shadow box covering it
+  const [sx, sy] = Y.size, c = P(sx / 2, sy / 2);
+  sun.position.set(c.x + 8, 14, c.z + 6); sun.target.position.copy(c);
+  const s = Math.max(sx, sy) * 0.75; Object.assign(sun.shadow.camera, {left: -s, right: s, top: s, bottom: -s, near: 1, far: 60});
+  sun.shadow.camera.updateProjectionMatrix();
+  dog = {...Y.start};
+}
+
+// ---- the dog: kinematic, a brake 0.15 m off anything (like Tight mode)
+let dog = {x: 0, y: 0, yaw: 0};
+const BODY = 0.2, BRAKE = 0.12;
+function clearance(x, y) {
+  let d = 1e9;
+  for (const c of colliders) {
+    if (c.pt) d = Math.min(d, Math.hypot(x - c.pt[0], y - c.pt[1]) - c.r);
+    else {const [ax, ay, bx, by] = c.seg, vx = bx - ax, vy = by - ay, t = Math.max(0, Math.min(1, ((x - ax) * vx + (y - ay) * vy) / (vx * vx + vy * vy)));
+      d = Math.min(d, Math.hypot(x - ax - t * vx, y - ay - t * vy) - c.r)}
+  }
+  return d - BODY;
+}
+const keys = {};
+addEventListener('keydown', e => {keys[e.key.toLowerCase()] = true;
+  if (e.key === 'l') {lens = lens === 'wide' ? 'ultrawide' : 'wide'; cam.fov = vfov(HFOV[lens]); cam.updateProjectionMatrix()}
+  if (e.key === 'r') build(Math.floor(Math.random() * 1e6));
+  if (e.key === 'm') mapOn = !mapOn});
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+let mapOn = true;
+
+function step(dt) {
+  const v = 0.6 * dt, w = 1.2 * dt;
+  const f = (keys['w'] ? 1 : 0) - (keys['s'] ? 1 : 0), l = (keys['a'] ? 1 : 0) - (keys['d'] ? 1 : 0);
+  dog.yaw += ((keys['q'] ? 1 : 0) - (keys['e'] ? 1 : 0)) * w;
+  const nx = dog.x + (f * Math.cos(dog.yaw) - l * Math.sin(dog.yaw)) * v, ny = dog.y + (f * Math.sin(dog.yaw) + l * Math.cos(dog.yaw)) * v;
+  if (clearance(nx, ny) > BRAKE || clearance(nx, ny) > clearance(dog.x, dog.y)) {dog.x = nx; dog.y = ny}
+}
+
+function place() {
+  const lx = dog.x + CAM_FWD * Math.cos(dog.yaw), ly = dog.y + CAM_FWD * Math.sin(dog.yaw);
+  cam.position.copy(P(lx, ly, CAM_H));
+  cam.lookAt(P(lx + Math.cos(dog.yaw), ly + Math.sin(dog.yaw), CAM_H - 0.06));
+}
+
+// ---- top-down map (debug view for us; the agent gets its own map_image)
+const mc = document.getElementById('map'), mx = mc.getContext('2d');
+function drawMap() {
+  mc.style.display = mapOn ? '' : 'none'; if (!mapOn || !Y) return;
+  const [sx, sy] = Y.size, k = Math.min(280 / sx, 280 / sy), X = x => 10 + x * k, Yp = y => 290 - y * k;
+  mx.fillStyle = '#eee'; mx.fillRect(0, 0, 300, 300); mx.lineWidth = 3;
+  for (const w of Y.walls) {mx.strokeStyle = {block: '#666', stucco: '#c9b79c', gate: '#8a5a2b'}[w.mat]; mx.beginPath(); mx.moveTo(X(w.a[0]), Yp(w.a[1])); mx.lineTo(X(w.b[0]), Yp(w.b[1])); mx.stroke()}
+  for (const o of Y.objects) {mx.fillStyle = o.type.startsWith('bin_blue') ? '#1f5fbf' : o.type === 'bin_black' ? '#222' : '#4a7a3a'; mx.beginPath(); mx.arc(X(o.x), Yp(o.y), Math.max(2, o.r * k), 0, 7); mx.fill()}
+  for (const i of Y.items) {mx.fillStyle = '#e33'; mx.fillRect(X(i.x) - 3, Yp(i.y) - 3, 6, 6)}
+  mx.fillStyle = '#f80'; mx.beginPath(); mx.arc(X(dog.x), Yp(dog.y), 5, 0, 7); mx.fill();
+  mx.strokeStyle = '#f80'; mx.lineWidth = 2; mx.beginPath(); mx.moveTo(X(dog.x), Yp(dog.y)); mx.lineTo(X(dog.x + Math.cos(dog.yaw)), Yp(dog.y + Math.sin(dog.yaw))); mx.stroke();
+}
+
+// ---- headless API for the trainer (later): set a pose, render one still, read it back as JPEG
+window.sim = {build, setPose: (x, y, yaw) => {dog = {x, y, yaw}}, setLens: l => {lens = l; cam.fov = vfov(HFOV[l]); cam.updateProjectionMatrix()},
+  shot: () => {place(); const t = performance.now(); renderer.render(scene, cam); const ms = performance.now() - t; return {ms, jpeg: canvas.toDataURL('image/jpeg', 0.9)}},
+  yard: () => Y, pose: () => dog};
+
+function fit() {const s = Math.min(innerWidth / W, innerHeight / H); renderer.setSize(W, H, false); canvas.style.width = W * s + 'px'; canvas.style.height = H * s + 'px'}
+addEventListener('resize', fit); fit();
+let last = performance.now(), ema = 0;
+function loop(t) {
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+  step(dt); place();
+  const t0 = performance.now(); renderer.render(scene, cam); ema = ema * 0.9 + (performance.now() - t0) * 0.1;
+  drawMap();
+  const its = Y ? Y.items.map(i => `${i.type.split('_').slice(-1)[0]} (${i.how}${i.near ? ' ' + i.near : ''})`).join(', ') : '';
+  document.getElementById('hud').innerHTML = `<b>go2sim</b> seed ${Y?.seed ?? '…'} · lens <b>${lens}</b> · render ${ema.toFixed(1)} ms<br>
+    <kbd>W</kbd><kbd>S</kbd> forward/back · <kbd>A</kbd><kbd>D</kbd> slide · <kbd>Q</kbd><kbd>E</kbd> turn · <kbd>L</kbd> lens · <kbd>R</kbd> new yard · <kbd>M</kbd> map<br>
+    dog (${dog.x.toFixed(1)}, ${dog.y.toFixed(1)}) · clearance ${Math.max(0, clearance(dog.x, dog.y)).toFixed(2)} m<br>items: ${its}`;
+  requestAnimationFrame(loop);
+}
+const Q = new URLSearchParams(location.search);
+build(+(Q.get('seed') ?? 1)).then(() => {if (Q.get('x')) dog = {x: +Q.get('x'), y: +Q.get('y'), yaw: +(Q.get('yaw') ?? 0)}; if (Q.get('lens')) sim.setLens(Q.get('lens')); requestAnimationFrame(loop)});
+</script></body></html>
