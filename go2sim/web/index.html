@@ -13,6 +13,8 @@
 </head><body>
 <canvas id="view"></canvas><canvas id="map" width="300" height="300"></canvas>
 <div id="hud"></div>
+<script>addEventListener('error',e=>{document.getElementById('hud').innerHTML='<b style="color:#f55">error</b> '+e.message+' @'+e.lineno});
+addEventListener('unhandledrejection',e=>{document.getElementById('hud').innerHTML='<b style="color:#f55">error</b> '+(e.reason&&(e.reason.stack||e.reason.message)||e.reason)})</script>
 <script type="module">
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
@@ -41,55 +43,67 @@ function pbr(role, rep = 1, opts = {}) {
     t.repeat.set(rep, rep); t.anisotropy = 8; if (srgb) t.colorSpace = THREE.SRGBColorSpace; return t};
   return new THREE.MeshStandardMaterial({map: ld('diff', true), normalMap: ld('nor'), roughnessMap: ld('rough'), ...opts});
 }
-const MAT_SIZE = {gravel: 0.45, pebbles: 0.3, stucco: 2.0, block: 1.6, planks: 1.5, rust: 1.0, paving: 2.0};
+const MAT_SIZE = {gravel: 0.45, pebbles: 0.3, stucco: 0.9, block: 1.6, planks: 1.5, rust: 1.0, paving: 2.0};
 const mats = {};
+const TINT = {};
 const mat = (role, sx, sy) => { // a material tiled for a surface of sx x sy metres
-  const k = `${role}:${sx.toFixed(1)}:${sy.toFixed(1)}`;
-  if (!mats[k]) {const m = pbr(role, 1); for (const t of [m.map, m.normalMap, m.roughnessMap]) t.repeat.set(sx / MAT_SIZE[role], sy / MAT_SIZE[role]); mats[k] = m}
+  const k = `${role}:${sx.toFixed(1)}:${sy.toFixed(1)}:${TINT[role] ?? ''}`;
+  if (!mats[k]) {const m = pbr(role, 1, TINT[role] ? {color: new THREE.Color(TINT[role])} : {});
+    for (const t of [m.map, m.normalMap, m.roughnessMap]) t.repeat.set(sx / MAT_SIZE[role], sy / MAT_SIZE[role]); mats[k] = m}
   return mats[k];
 };
 
 // ---- sky + sun
-new RGBELoader().load('/assets/sky.hdr', t => {t.mapping = THREE.EquirectangularReflectionMapping; scene.environment = t; scene.background = t; scene.environmentIntensity = 1.3});
+new RGBELoader().load('/assets/sky.hdr', t => {t.mapping = THREE.EquirectangularReflectionMapping; scene.environment = t; scene.background = t; scene.environmentIntensity = 1.8});
 const sun = new THREE.DirectionalLight(0xfff2dd, 2.6);
 sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.02;
 scene.add(sun, sun.target);
-scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x9a8570, 0.9));
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0xa89078, 1.3));
 
 // ---- models (glTF, Poly Haven)
 const gl = new GLTFLoader(); const models = {};
 const loadModel = id => models[id] ??= new Promise(res => gl.load(`/assets/models/${id}/${id}.gltf`, g => {
   g.scene.traverse(o => {if (o.isMesh) {o.castShadow = o.receiveShadow = true}}); res(g.scene)}, undefined, () => res(null)));
 
-// wheelie bin from shapes (no CC0 model): tapered body, lid, two wheels
+// wheelie bin from shapes (no CC0 model): tapered body wider at the top, lid hinged at the back, wheels + axle +
+// handle at the back (local +z = the side people push against the wall)
 function wheelieBin(color) {
   const g = new THREE.Group();
-  const plastic = new THREE.MeshStandardMaterial({color, roughness: 0.55, metalness: 0});
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.30, 1.0, 4, 1), plastic);
-  body.rotation.y = Math.PI / 4; body.scale.set(1, 1, 1.15); body.position.y = 0.55;
-  const lid = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.05, 0.78), plastic); lid.position.set(0, 1.08, 0.02);
-  const tyre = new THREE.MeshStandardMaterial({color: 0x1a1a1a, roughness: 0.9});
-  for (const sx of [-0.27, 0.27]) {const w = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.05, 20), tyre);
-    w.rotation.z = Math.PI / 2; w.position.set(sx, 0.1, 0.33); g.add(w)}
-  g.add(body, lid); g.traverse(o => {if (o.isMesh) o.castShadow = o.receiveShadow = true});
+  const plastic = new THREE.MeshStandardMaterial({color, roughness: 0.6, metalness: 0});
+  const shape = new THREE.Shape([[-0.26, 0], [0.26, 0], [0.31, 1.0], [-0.31, 1.0]].map(([x, y]) => new THREE.Vector2(x, y)));
+  const body = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, {depth: 0.62, bevelEnabled: true, bevelSize: 0.02, bevelThickness: 0.02}), plastic);
+  body.position.set(0, 0.06, -0.34);
+  const lid = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.05, 0.72), plastic); lid.position.set(0, 1.09, -0.01);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.05, 0.06), plastic); handle.position.set(0, 1.0, 0.33);
+  const dark = new THREE.MeshStandardMaterial({color: 0x161616, roughness: 0.85});
+  const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.6, 8), dark); axle.rotation.z = Math.PI / 2; axle.position.set(0, 0.1, 0.3);
+  g.add(body, lid, handle, axle);
+  for (const sx of [-0.29, 0.29]) {
+    const w = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.05, 24), dark); w.rotation.z = Math.PI / 2; w.position.set(sx, 0.1, 0.3); g.add(w);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.055, 12), plastic.clone()); hub.material.color.offsetHSL(0, 0, -0.15);
+    hub.rotation.z = Math.PI / 2; hub.position.set(sx, 0.1, 0.3); g.add(hub);
+  }
+  g.traverse(o => {if (o.isMesh) o.castShadow = o.receiveShadow = true});
   return g;
 }
 
 const SCALE = {flathead_screwdriver: 1, cross_pein_hammer: 1, barrel_03: 1, metal_trash_can: 1, fern_02: 1.4,
-  fir_sapling: 0.9, compost_bags: 1, garden_hose_wall_mounted_01: 1, crystalline_iceplant: 2.5};
+  fir_sapling: 0.9, compost_bags: 1, garden_hose_wall_mounted_01: 1, crystalline_iceplant: 2.5, bark_debris_01: 1, dry_branches_medium_01: 1};
+const LIES_FLAT = new Set(['flathead_screwdriver', 'cross_pein_hammer']);  // the models stand upright: lay them down
 let world = null, Y = null, colliders = [];
 
 async function build(seed) {
   if (world) scene.remove(world);
   world = new THREE.Group(); scene.add(world); colliders = [];
   Y = await (await fetch('/yard?seed=' + seed)).json();
+  TINT.gravel = TINT.pebbles = Y.ground_tint; TINT.stucco = Y.stucco_tint;
   // ground
   for (const gnd of Y.grounds) {
     const shape = new THREE.Shape(gnd.poly.map(([x, y]) => new THREE.Vector2(x, y)));
     const geo = new THREE.ShapeGeometry(shape); geo.rotateX(-Math.PI / 2);
     const uv = geo.attributes.uv, pos = geo.attributes.position;
     for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) / MAT_SIZE[gnd.mat], -pos.getZ(i) / MAT_SIZE[gnd.mat]);
-    const m = pbr(gnd.mat, 1); const mesh = new THREE.Mesh(geo, m);
+    const m = pbr(gnd.mat, 1, TINT[gnd.mat] ? {color: new THREE.Color(TINT[gnd.mat])} : {}); const mesh = new THREE.Mesh(geo, m);
     mesh.position.y = gnd.mat === 'paving' ? 0.012 : 0; mesh.receiveShadow = true; world.add(mesh);
   }
   // walls
@@ -106,14 +120,16 @@ async function build(seed) {
     colliders.push({seg: [ax, ay, bx, by], r: w.t / 2});
   }
   // things
-  for (const o of [...Y.objects, ...Y.items]) {
+  for (const o of [...Y.objects, ...(Y.clutter ?? []), ...Y.items]) {
     let m;
     if (o.type === 'bin_blue') m = wheelieBin(0x1f5fbf);
     else if (o.type === 'bin_black') m = wheelieBin(0x222222);
-    else {const src = await loadModel(o.type); if (!src) continue; m = src.clone(true); m.scale.setScalar(SCALE[o.type] ?? 1)}
-    m.position.copy(P(o.x, o.y, 0)); m.rotation.y = o.yaw ?? 0;
-    if (o.type === 'flathead_screwdriver' || o.type === 'cross_pein_hammer') {m.rotation.z = Math.PI / 2; m.position.y = 0.02}
-    world.add(m);
+    else {const src = await loadModel(o.type); if (!src) continue; m = src.clone(true); m.scale.setScalar((SCALE[o.type] ?? 1) * (o.s ?? 1))}
+    const holder = new THREE.Group(); holder.add(m); holder.position.copy(P(o.x, o.y, 0));
+    if (o.type.startsWith('bin_') && o.wdir) holder.rotation.y = Math.atan2(o.wdir[0], -o.wdir[1]) + (o.yaw % 0.3);  // back to the wall
+    else holder.rotation.y = o.yaw ?? 0;
+    if (LIES_FLAT.has(o.type)) {m.rotation.x = -Math.PI / 2; m.position.y = 0.012}
+    world.add(holder);
     if (o.r) colliders.push({pt: [o.x, o.y], r: o.r});
   }
   // sun over the yard, shadow box covering it
@@ -173,16 +189,16 @@ function drawMap() {
 
 // ---- headless API for the trainer (later): set a pose, render one still, read it back as JPEG
 window.sim = {build, setPose: (x, y, yaw) => {dog = {x, y, yaw}}, setLens: l => {lens = l; cam.fov = vfov(HFOV[l]); cam.updateProjectionMatrix()},
-  shot: () => {place(); const t = performance.now(); renderer.render(scene, cam); const ms = performance.now() - t; return {ms, jpeg: canvas.toDataURL('image/jpeg', 0.9)}},
+  shot: () => {place(); const t = performance.now(); renderer.render(scene, cam); renderer.getContext().finish(); const ms = performance.now() - t; return {ms, jpeg: canvas.toDataURL('image/jpeg', 0.9)}},
   yard: () => Y, pose: () => dog};
 
 function fit() {const s = Math.min(innerWidth / W, innerHeight / H); renderer.setSize(W, H, false); canvas.style.width = W * s + 'px'; canvas.style.height = H * s + 'px'}
 addEventListener('resize', fit); fit();
-let last = performance.now(), ema = 0;
+let last = performance.now(), ema = 0, frame = 0;
 function loop(t) {
   const dt = Math.min(0.05, (t - last) / 1000); last = t;
   step(dt); place();
-  const t0 = performance.now(); renderer.render(scene, cam); ema = ema * 0.9 + (performance.now() - t0) * 0.1;
+  const t0 = performance.now(); renderer.render(scene, cam); if (++frame % 30 === 0) {renderer.getContext().finish(); ema = performance.now() - t0}
   drawMap();
   const its = Y ? Y.items.map(i => `${i.type.split('_').slice(-1)[0]} (${i.how}${i.near ? ' ' + i.near : ''})`).join(', ') : '';
   document.getElementById('hud').innerHTML = `<b>go2sim</b> seed ${Y?.seed ?? '…'} · lens <b>${lens}</b> · render ${ema.toFixed(1)} ms<br>

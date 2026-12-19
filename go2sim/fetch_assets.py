@@ -15,11 +15,12 @@ A = Path(__file__).resolve().parent / "assets"
 API = "https://api.polyhaven.com"
 RES = "1k"
 TEXTURES = {  # role -> Poly Haven id
-    "gravel": "gravel", "pebbles": "dry_river_pebbles", "stucco": "white_stucco", "block": "concrete_block_wall",
+    "gravel": "gravel", "pebbles": "dry_river_pebbles", "stucco": "white_stucco", "block": "concrete_block_wall_02",
     "planks": "brown_planks_05", "rust": "rusty_metal_02", "paving": "precast_stone_paving",
 }
 MODELS = ["flathead_screwdriver", "cross_pein_hammer", "barrel_03", "metal_trash_can", "fern_02", "fir_sapling",
-          "compost_bags", "garden_hose_wall_mounted_01", "crystalline_iceplant"]
+          "compost_bags", "garden_hose_wall_mounted_01", "crystalline_iceplant",
+          "bark_debris_01", "dry_branches_medium_01"]
 HDRIS = ["kloofendal_48d_partly_cloudy_puresky", "kloofendal_48d_partly_cloudy", "aarfontein_pan"]
 UA = {"User-Agent": "go2sim-asset-fetch"}
 
