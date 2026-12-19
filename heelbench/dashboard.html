@@ -62,6 +62,7 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:5px;borde
   <button onclick="micTest()" id="mictest" style="background:#33475e;color:#fff;border:0;padding:8px 10px;border-radius:6px">Test mic (5 s)</button>
   <label style="font-size:13px;opacity:.9"><input type="checkbox" id="demofresh" checked> fresh map</label>
   <button id="demostart" onclick="demoStart()" style="background:#1f7a46;color:#fff;border:0;padding:8px 16px;border-radius:6px;font-weight:600">● Start demo</button>
+  <button id="democont" onclick="demoStart(true)" style="background:#2b5f8a;color:#fff;border:0;padding:8px 12px;border-radius:6px" title="record part 2 of the last demo on the same map (no reset)">▶ Continue last</button>
   <button id="demomark" onclick="demoMark()" style="display:none;background:#33475e;color:#fff;border:0;padding:8px 12px;border-radius:6px">Mark</button>
   <button id="demostop" onclick="demoStop(true)" style="display:none;background:#b3262d;color:#fff;border:0;padding:8px 16px;border-radius:6px;font-weight:600">■ Stop</button>
   <button id="demotoss" onclick="if(confirm('Stop and mark this demo as bad (kept on disk, left out of training)?'))demoStop(false)" style="display:none;background:transparent;color:#ccc;border:1px solid #555;padding:8px 10px;border-radius:6px">Stop, bad take</button>
@@ -208,13 +209,13 @@ function renderLog(){
   el.innerHTML=ev.filter(e=>e.text||e.kind!=='tool').map(e=>`<div class="k-${esc(e.kind)}"><b>${mmss(e.rel_s)} ${esc(e.kind)}</b> ${esc(e.text)}</div>`).join('');
   if(atBottom) el.scrollTop=el.scrollHeight;
 }
-async function demoStart(){const r=await (await api('/api/demo/start',{note:$('demonote').value,fresh_map:$('demofresh').checked,mic:$('demomic').value})).json();
+async function demoStart(cont){const r=await (await api('/api/demo/start',{note:$('demonote').value,fresh_map:$('demofresh').checked,mic:$('demomic').value,continue:!!cont})).json();
   if(!r.ok)alert(r.error);else if(r.audio_err)alert(r.audio_err);demoTick()}
 async function demoStop(keep){const r=await (await api('/api/demo/stop',{keep,note:$('demonote').value})).json();
   if(r.ok){$('demonote').value='';$('demostat').textContent=`saved ${r.dir} (${mmss(r.seconds)})${keep?'':' · marked bad'}`}demoTick()}
 async function demoMark(){const w=prompt('Mark (optional words, e.g. "line-up done", "found hammer"):','')??'';await api('/api/demo/mark',{what:w||'mark'});demoTick()}
 async function demoTick(){try{const d=await (await fetch('/api/demo')).json(),on=d.recording;
-  $('demostart').style.display=on?'none':'';['demomark','demostop','demotoss'].forEach(i=>$(i).style.display=on?'':'none');
+  $('demostart').style.display=on?'none':'';$('democont').style.display=on?'none':'';['demomark','demostop','demotoss'].forEach(i=>$(i).style.display=on?'':'none');
   if(on)$('demostat').innerHTML=`<span style="color:#ff5a5a">● REC</span> ${d.dir} · ${mmss(d.elapsed_s)} · ${d.frames} photos · ${d.maps} maps · audio ${d.audio_kb} KB · ${d.marks} marks`+(d.audio_err?` · <span style="color:#ff5a5a">${d.audio_err}</span>`:'');
   else if(!$('demostat').textContent.startsWith('saved'))$('demostat').textContent=`${d.today-1} demo(s) today`;
 }catch(e){}}

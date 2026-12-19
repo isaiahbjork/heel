@@ -90,8 +90,19 @@ class Demo:
     async def start(self, body: dict) -> dict:
         if self.dir is not None:
             return {"ok": False, "error": "already recording " + self.dir.name}
-        self.n_today = len([d for d in DEMOS.glob(time.strftime("%Y%m%d") + "-*-demo*") if d.is_dir()]) + 1
-        d = DEMOS / f"{time.strftime('%Y%m%d-%H%M%S')}-demo{self.n_today}"
+        self.n_today = len([d for d in DEMOS.glob(time.strftime("%Y%m%d") + "-*-demo*") if d.is_dir()
+                            and "-part" not in d.name]) + 1
+        cont = None
+        if body.get("continue"):  # a second part of the last demo (phone died, battery swap): same map, no reset
+            last = sorted((d for d in DEMOS.glob("*-demo*") if d.is_dir()), key=lambda d: d.stat().st_mtime)
+            if not last:
+                return {"ok": False, "error": "no earlier demo to continue"}
+            base = last[-1].name.split("-part")[0]
+            n = len(list(DEMOS.glob(base + "-part*"))) + 2
+            d, cont = DEMOS / f"{base}-part{n}", base
+            body = {**body, "fresh_map": False}
+        else:
+            d = DEMOS / f"{time.strftime('%Y%m%d-%H%M%S')}-demo{self.n_today}"
         self.reset = body.get("fresh_map", True) is not False
         if self.reset:  # start like an agent run: empty map + blank memory (the bench's own clean slate)
             from .run import post
@@ -106,7 +117,7 @@ class Demo:
         (d / "map").mkdir()
         self.dir, self.t0, self.audio_err = d, time.time(), None
         self.mic = str(body.get("mic") or MIC)
-        meta = {"start_ts": self.t0, "fresh_map": self.reset, "note": str(body.get("note") or "")[:500], "light": body.get("light"),
+        meta = {"start_ts": self.t0, "continues": cont, "fresh_map": self.reset, "note": str(body.get("note") or "")[:500], "light": body.get("light"),
                 "items": body.get("items"), "mic": self.mic}
         (d / "meta.json").write_text(json.dumps(meta, indent=2))
         env = {**os.environ, "PYTHONPATH": str(ROOT)}
